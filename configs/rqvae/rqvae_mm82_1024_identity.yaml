@@ -1,0 +1,33 @@
+device: cuda
+model_type: identity
+num_codebooks: 3
+codebook_size:
+  - 256
+  - 256
+  - 256
+shared_codebook: false
+kmeans_method: kmeans
+kmeans_iters: 25
+distances_method: l2
+input_l2_normalize: true
+latent_l2_normalize: true
+loss_beta: 0.25
+batch_size: 2048
+epochs: 20
+lr: 0.0005
+mm_emb_batch_size: 100000
+mm_scan_log_every: 10
+kmeans_init_samples: 100000
+encode_batch_size: 8192
+log_every_batches: 100
+codebook_usage_sample_size: 0
+codebook_usage_eval_batch_size: 8192
+early_stopping: true
+early_stopping_patience: 3
+early_stopping_monitor: sid_quality
+early_stopping_sid_min_delta: 0.0005
+early_stopping_loss_min_delta: 0.0001
+early_stopping_warmup_epochs: 2
+collision_reassign_enabled: true
+collision_reassign_beam_width: 8
+collision_reassign_batch_size: 2048

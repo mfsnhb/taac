@@ -1,0 +1,1 @@
+"""Generative SID model code."""

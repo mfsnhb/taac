@@ -1,0 +1,23 @@
+device: cuda
+architecture: encoder_decoder
+max_behavior_len: 101
+hidden_size: 512
+num_layers: 6
+num_heads: 8
+ffn_hidden_size: 2048
+dropout: 0.1
+batch_size: 256
+epochs: 10
+lr: 0.0005
+action_vocab_size: 2
+user_sparse_feature_ids: ["103", "104", "105", "109"]
+user_array_feature_ids: ["106", "107", "108", "110"]
+user_array_max_len: 5
+user_hash_size: 10003
+user_feature_hash_size: 5003
+click_action: 1
+exposure_negative_loss_weight: 1.0
+gradient_checkpointing: true
+early_stop_patience: 2
+early_stop_min_delta: 0.005
+early_stop_min_epochs: 3

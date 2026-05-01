@@ -1,0 +1,36 @@
+device: cuda
+architecture: decoder_only
+max_behavior_len: 100
+hidden_size: 512
+num_layers: 6
+num_heads: 8
+ffn_hidden_size: 2048
+dropout: 0.1
+batch_size: 256
+epochs: 1
+lr: 0.0005
+action_vocab_size: 2
+user_sparse_feature_ids: ["103", "104", "105", "109"]
+user_array_feature_ids: ["106", "107", "108", "110"]
+user_array_max_len: 5
+user_hash_size: 10003
+user_feature_hash_size: 5003
+click_action: 1
+item_embedding_path: null
+time_gap_bucket_count: 64
+similarity_function: cosine
+sid_loss_weight: 1.0
+infonce_loss_weight: 1.0
+infonce_temperature: 0.1
+logq_debias: false
+infonce_num_negatives: 2096
+infonce_num_random_negatives: 1048
+infonce_num_batch_hard_negatives: 786
+infonce_num_embedding_hard_negatives: 262
+embedding_neighbor_cache_path: data/processed/item_fusion/item_fusion_emb_neighbors_top64.pt
+embedding_neighbor_count: 64
+embedding_neighbor_build_batch_size: 256
+embedding_neighbor_build_device: cuda
+early_stop_patience: 2
+early_stop_min_delta: 0.005
+early_stop_min_epochs: 3

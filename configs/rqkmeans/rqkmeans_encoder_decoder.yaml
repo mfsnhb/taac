@@ -1,0 +1,33 @@
+device: cuda
+cluster_method: balanced_kmeans
+num_codebooks: 3
+codebook_size:
+  - 8192
+  - 8192
+  - 8192
+max_iter: 25
+batch_size: 65536
+assignment_batch_size: 8192
+init_sample_size: 100000
+top_candidates: 50
+balance_refine_iters: 5
+collision_reassign_enabled: false
+collision_reassign_beam_width: 16
+collision_reassign_batch_size: 1024
+random_state: 42
+tol: 0.0001
+rotation_method: opq_pca
+rotation_sample_size: 200000
+rotation_whiten: false
+rotation_eps: 0.000001
+residual_l2_normalize: true
+residual_l2_eps: 0.000000000001
+input_l2_normalize: true
+mm_emb_batch_size: 100000
+mm_scan_log_every: 10
+checkpoint_dir: outputs/checkpoints/rqkmeans_encoder_decoder
+checkpoint_filename: rqkmeans_ckpt.npz
+semantic_id_dir: data/processed/semantic_id/rqkmeans_encoder_decoder
+item_sid_filename: item_sid.parquet
+sid_to_items_filename: sid_to_items.json
+report_filename: semantic_id_report.json
