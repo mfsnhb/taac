@@ -62,12 +62,6 @@ class RqKmeansConfig:
     random_state: int = 42
     device: str = "cuda"
     tol: float = 1e-4
-    rotation_method: str = "none"
-    rotation_sample_size: int = 200000
-    rotation_whiten: bool = False
-    rotation_eps: float = 1e-6
-    residual_l2_normalize: bool = False
-    residual_l2_eps: float = 1e-12
 
 
 @dataclass(slots=True)
@@ -82,9 +76,9 @@ class RqKmeansFitResult:
 
 
 @dataclass(slots=True)
-class CollisionReassignResult:
+class LargeBucketReassignResult:
     codes: np.ndarray
-    stats: dict[str, float | int | bool]
+    stats: dict[str, object]
 
 
 def rqkmeans_config_from_dict(
@@ -113,12 +107,6 @@ def rqkmeans_config_from_dict(
         random_state=int(config_dict.get("random_state", 42)),
         device=str(config_dict.get("device", "cuda")),
         tol=float(config_dict.get("tol", 1e-4)),
-        rotation_method=str(config_dict.get("rotation_method", "none")).strip().lower(),
-        rotation_sample_size=int(config_dict.get("rotation_sample_size", 200000)),
-        rotation_whiten=bool(config_dict.get("rotation_whiten", False)),
-        rotation_eps=float(config_dict.get("rotation_eps", 1e-6)),
-        residual_l2_normalize=bool(config_dict.get("residual_l2_normalize", False)),
-        residual_l2_eps=float(config_dict.get("residual_l2_eps", 1e-12)),
     )
 
 
@@ -136,137 +124,6 @@ def _as_numpy_float32(embeddings: torch.Tensor | np.ndarray) -> np.ndarray:
     if array.ndim != 2:
         raise ValueError(f"Expected 2D embeddings, got shape={array.shape}")
     return np.asarray(array, dtype=np.float32, order="C")
-
-
-def _l2_normalize_rows_inplace(data: np.ndarray, *, eps: float) -> dict[str, float]:
-    norms = np.sqrt(np.einsum("ij,ij->i", data, data, dtype=np.float32)).astype(np.float32, copy=False)
-    safe_norms = np.maximum(norms, float(eps)).astype(np.float32, copy=False)
-    data /= safe_norms[:, None]
-    return {
-        "norm_mean": float(np.mean(norms.astype(np.float64))),
-        "norm_p05": float(np.quantile(norms.astype(np.float64), 0.05)),
-        "norm_p50": float(np.quantile(norms.astype(np.float64), 0.50)),
-        "norm_p95": float(np.quantile(norms.astype(np.float64), 0.95)),
-    }
-
-
-def _fit_pca_rotation(
-    data: np.ndarray,
-    *,
-    sample_size: int,
-    random_state: int,
-    eps: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, float | int | str]]:
-    sample = _sample_rows(
-        data,
-        sample_size=int(sample_size),
-        random_state=int(random_state),
-    ).astype(np.float64, copy=True)
-    mean = np.mean(sample, axis=0, dtype=np.float64)
-    sample -= mean
-    cov = np.matmul(sample.T, sample) / max(1, int(sample.shape[0]) - 1)
-    eigenvalues, eigenvectors = np.linalg.eigh(cov)
-    order = np.argsort(eigenvalues)[::-1]
-    sorted_eigenvalues = np.maximum(eigenvalues[order], float(eps))
-    rotation = eigenvectors[:, order]
-    whitening_scale = 1.0 / np.sqrt(sorted_eigenvalues)
-    explained = sorted_eigenvalues / max(float(np.sum(sorted_eigenvalues)), float(eps))
-    metadata: dict[str, float | int | str] = {
-        "method": "pca_rotation",
-        "sample_size": int(sample.shape[0]),
-        "explained_variance_top1": float(explained[0]),
-        "explained_variance_top8": float(np.sum(explained[: min(8, explained.shape[0])])),
-        "explained_variance_top32": float(np.sum(explained[: min(32, explained.shape[0])])),
-        "eigenvalue_min": float(sorted_eigenvalues[-1]),
-        "eigenvalue_max": float(sorted_eigenvalues[0]),
-    }
-    return (
-        mean.astype(np.float32, copy=False),
-        rotation.astype(np.float32, copy=False),
-        whitening_scale.astype(np.float32, copy=False),
-        metadata,
-    )
-
-
-def _apply_rotation_transform(
-    data: np.ndarray,
-    *,
-    mean: np.ndarray,
-    rotation: np.ndarray,
-    whitening_scale: np.ndarray | None,
-    batch_size: int,
-) -> np.ndarray:
-    output = np.empty_like(data, dtype=np.float32)
-    batch_size = max(1, int(batch_size))
-    rotation_matrix = np.asarray(rotation, dtype=np.float32)
-    mean_vector = np.asarray(mean, dtype=np.float32)
-    scale_vector = None if whitening_scale is None else np.asarray(whitening_scale, dtype=np.float32)
-    for start in range(0, int(data.shape[0]), batch_size):
-        end = min(start + batch_size, int(data.shape[0]))
-        transformed = np.matmul(data[start:end] - mean_vector, rotation_matrix)
-        if scale_vector is not None:
-            transformed = transformed * scale_vector
-        output[start:end] = transformed.astype(np.float32, copy=False)
-    return output
-
-
-def _preprocess_rqkmeans_data(
-    data: np.ndarray,
-    config: RqKmeansConfig,
-) -> tuple[np.ndarray, dict[str, float | int | str | bool], dict[str, np.ndarray]]:
-    method = str(config.rotation_method).strip().lower()
-    metadata: dict[str, float | int | str | bool] = {
-        "rotation_method": method,
-        "rotation_whiten": bool(config.rotation_whiten),
-        "residual_l2_normalize": bool(config.residual_l2_normalize),
-    }
-    transform_arrays: dict[str, np.ndarray] = {}
-    if method in {"", "none", "identity"}:
-        return data, metadata, transform_arrays
-    if method not in {"pca", "pca_rotation", "opq", "opq_pca"}:
-        raise ValueError(
-            f"Unsupported rotation_method={config.rotation_method!r}. "
-            "Expected one of: none, pca, pca_rotation, opq, opq_pca."
-        )
-
-    started_at = time.perf_counter()
-    mean, rotation, whitening_scale, rotation_metadata = _fit_pca_rotation(
-        data,
-        sample_size=int(config.rotation_sample_size),
-        random_state=int(config.random_state),
-        eps=float(config.rotation_eps),
-    )
-    transformed = _apply_rotation_transform(
-        data,
-        mean=mean,
-        rotation=rotation,
-        whitening_scale=whitening_scale if bool(config.rotation_whiten) else None,
-        batch_size=int(config.batch_size),
-    )
-    metadata.update(rotation_metadata)
-    metadata.update(
-        {
-            "rotation_method": "opq_pca",
-            "rotation_elapsed_sec": float(time.perf_counter() - started_at),
-        }
-    )
-    transform_arrays["rotation_mean"] = mean
-    transform_arrays["rotation_matrix"] = rotation
-    if bool(config.rotation_whiten):
-        transform_arrays["rotation_whitening_scale"] = whitening_scale
-    LOGGER.info(
-        (
-            "RQ-KMeans rotation preprocessing: method=%s whiten=%s sample=%d "
-            "top1_var=%.4f top32_var=%.4f elapsed=%.2fs"
-        ),
-        str(metadata["rotation_method"]),
-        bool(config.rotation_whiten),
-        int(rotation_metadata["sample_size"]),
-        float(rotation_metadata["explained_variance_top1"]),
-        float(rotation_metadata["explained_variance_top32"]),
-        float(metadata["rotation_elapsed_sec"]),
-    )
-    return transformed, metadata, transform_arrays
 
 
 def _squared_l2_topk(
@@ -409,7 +266,7 @@ def _encode_code_keys(codes: np.ndarray, codebook_size: Sequence[int]) -> np.nda
     return keys
 
 
-def _collect_collision_ranges(keys: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _collect_bucket_ranges(keys: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if keys.ndim != 1:
         raise ValueError(f"Expected 1D key array, got shape={keys.shape}")
     if int(keys.shape[0]) == 0:
@@ -418,6 +275,11 @@ def _collect_collision_ranges(keys: np.ndarray) -> tuple[np.ndarray, np.ndarray,
     sorted_keys = keys[order]
     starts = np.r_[0, np.flatnonzero(sorted_keys[1:] != sorted_keys[:-1]) + 1].astype(np.int64, copy=False)
     ends = np.r_[starts[1:], int(keys.shape[0])].astype(np.int64, copy=False)
+    return order, starts, ends
+
+
+def _collect_collision_ranges(keys: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    order, starts, ends = _collect_bucket_ranges(keys)
     collision_mask = (ends - starts) > 1
     return order, starts[collision_mask], ends[collision_mask]
 
@@ -523,18 +385,20 @@ def _beam_candidate_rqkmeans_codes(
     return output_codes, output_costs
 
 
-def reassign_colliding_rqkmeans_codes(
+def reassign_large_bucket_rqkmeans_codes(
     embeddings: torch.Tensor | np.ndarray,
     *,
     item_ids: Sequence[int],
     codebooks: Sequence[np.ndarray],
     codes: np.ndarray,
     codebook_size: Sequence[int],
-    beam_width: int = 8,
+    max_bucket_size: int = 32,
+    beam_width: int = 32,
     batch_size: int = 1024,
+    fallback_collision_ratio: float = 0.20,
     device: str = "cuda",
     logger: logging.Logger | None = None,
-) -> CollisionReassignResult:
+) -> LargeBucketReassignResult:
     logger = logger or LOGGER
     data = _as_numpy_float32(embeddings)
     codes_array = np.asarray(codes, dtype=np.int32)
@@ -546,145 +410,242 @@ def reassign_colliding_rqkmeans_codes(
         raise ValueError(f"item_ids/code row mismatch: item_ids={len(item_ids)} codes={codes_array.shape[0]}")
     if len(codebooks) != int(codes_array.shape[1]):
         raise ValueError(f"codebooks/code level mismatch: codebooks={len(codebooks)} levels={codes_array.shape[1]}")
+    if len(codebook_size) != int(codes_array.shape[1]):
+        raise ValueError(f"codebook_size/code level mismatch: codebook_size={len(codebook_size)} levels={codes_array.shape[1]}")
 
     started_at = time.perf_counter()
-    initial_keys = _encode_code_keys(codes_array, codebook_size)
-    order, collision_starts, collision_ends = _collect_collision_ranges(initial_keys)
-    collision_group_count = int(collision_starts.shape[0])
-    colliding_item_count = int(np.sum(collision_ends - collision_starts))
-    if collision_group_count == 0 or int(beam_width) <= 1:
-        return CollisionReassignResult(
-            codes=codes_array.copy(),
-            stats={
-                "enabled": True,
-                "collision_group_count": collision_group_count,
-                "colliding_item_count": colliding_item_count,
-                "candidate_beam_width": int(max(1, beam_width)),
-                "candidate_batch_size": int(max(1, batch_size)),
-                "reassigned_item_count": 0,
-                "resolved_group_count": 0,
-                "unresolved_group_count": collision_group_count,
-                "elapsed_sec": float(time.perf_counter() - started_at),
-            },
-        )
-
-    group_lengths = (collision_ends - collision_starts).astype(np.int64, copy=False)
-    group_offsets = np.r_[0, np.cumsum(group_lengths)].astype(np.int64, copy=False)
-    colliding_rows = np.empty(int(group_offsets[-1]), dtype=np.int64)
-    for group_idx, (start, end) in enumerate(zip(collision_starts, collision_ends)):
-        colliding_rows[int(group_offsets[group_idx]) : int(group_offsets[group_idx + 1])] = order[
-            int(start) : int(end)
-        ]
-    is_colliding = np.zeros(int(codes_array.shape[0]), dtype=np.bool_)
-    is_colliding[colliding_rows] = True
-    taken_keys = set(int(value) for value in initial_keys[~is_colliding].tolist())
-    reserved_collision_keys = set(int(initial_keys[int(order[int(start)])]) for start in collision_starts.tolist())
-
-    candidate_codes, candidate_costs = _beam_candidate_rqkmeans_codes(
-        data[colliding_rows],
-        codebooks,
-        beam_width=int(beam_width),
-        batch_size=int(batch_size),
-        device=_resolve_torch_device(device),
-        logger=logger,
-    )
-    flat_candidate_codes = candidate_codes.reshape(-1, int(codes_array.shape[1]))
-    candidate_keys = _encode_code_keys(flat_candidate_codes, codebook_size).reshape(
-        candidate_codes.shape[0],
-        candidate_codes.shape[1],
-    )
-
+    max_bucket_size = max(1, int(max_bucket_size))
+    beam_width = max(1, int(beam_width))
+    batch_size = max(1, int(batch_size))
+    level_count = int(codes_array.shape[1])
+    torch_device = _resolve_torch_device(device)
     output_codes = codes_array.copy()
-    reassigned_item_count = 0
-    resolved_group_count = 0
-    unresolved_group_count = 0
-    cursor = 0
+    initial_stats = _summarize_code_collisions(output_codes)
+
+    codebook_arrays = [np.asarray(codebook, dtype=np.float32) for codebook in codebooks]
+    codebook_tensors = [torch.from_numpy(codebook).to(device=torch_device, dtype=torch.float32) for codebook in codebook_arrays]
     item_id_array = np.asarray([int(item_id) for item_id in item_ids], dtype=np.int64)
-    sorted_group_indices = np.argsort(-group_lengths, kind="mergesort")
 
-    for progress_idx, group_idx_raw in enumerate(sorted_group_indices, start=1):
-        group_idx = int(group_idx_raw)
-        group_start = int(group_offsets[group_idx])
-        group_end = int(group_offsets[group_idx + 1])
-        group_rows = colliding_rows[group_start:group_end]
-        group_original_key = int(initial_keys[int(group_rows[0])])
-        group_candidate_keys = candidate_keys[group_start:group_end]
-        group_candidate_codes = candidate_codes[group_start:group_end]
-        group_costs = candidate_costs[group_start:group_end]
-        if group_costs.shape[1] >= 2:
-            cost_gap = group_costs[:, 1] - group_costs[:, 0]
+    def _overflow_rows_for_codes(current_codes: np.ndarray) -> tuple[np.ndarray, int, int, dict[int, int]]:
+        keys = _encode_code_keys(current_codes, codebook_size)
+        order, starts, ends = _collect_bucket_ranges(keys)
+        bucket_lengths = (ends - starts).astype(np.int64, copy=False)
+        large_bucket_indices = np.nonzero(bucket_lengths > max_bucket_size)[0].astype(np.int64, copy=False)
+        move_rows: list[np.ndarray] = []
+        for bucket_idx in large_bucket_indices.tolist():
+            bucket_start = int(starts[int(bucket_idx)])
+            bucket_end = int(ends[int(bucket_idx)])
+            bucket_rows = order[bucket_start:bucket_end]
+            bucket_data = data[bucket_rows]
+            centroid = np.mean(bucket_data.astype(np.float64), axis=0, dtype=np.float64).astype(np.float32, copy=False)
+            distances = np.sum((bucket_data - centroid[None, :]).astype(np.float32) ** 2, axis=1)
+            local_order = np.lexsort((item_id_array[bucket_rows], distances))
+            keep_local = local_order[:max_bucket_size]
+            keep_mask = np.zeros(int(bucket_rows.shape[0]), dtype=np.bool_)
+            keep_mask[keep_local] = True
+            move_rows.append(bucket_rows[~keep_mask])
+        if move_rows:
+            overflow_rows = np.concatenate(move_rows).astype(np.int64, copy=False)
         else:
-            cost_gap = np.full(group_costs.shape[0], np.inf, dtype=np.float32)
-        local_order = np.lexsort((item_id_array[group_rows], -cost_gap))
-        group_chosen_keys: list[int] = []
+            overflow_rows = np.empty(0, dtype=np.int64)
+        bucket_counts = {int(key): int(count) for key, count in zip(keys[order[starts]], bucket_lengths)}
+        for row_idx in overflow_rows.tolist():
+            row_key = int(keys[int(row_idx)])
+            bucket_counts[row_key] = bucket_counts.get(row_key, 0) - 1
+        overflow_item_count = int(np.sum(bucket_lengths[large_bucket_indices] - max_bucket_size))
+        return overflow_rows, int(large_bucket_indices.shape[0]), overflow_item_count, bucket_counts
 
-        for local_pos in local_order.tolist():
-            chosen_key: int | None = None
-            chosen_code: np.ndarray | None = None
-            seen_row_keys: set[int] = set()
-            for beam_pos in range(int(group_candidate_keys.shape[1])):
-                candidate_key = int(group_candidate_keys[local_pos, beam_pos])
-                if candidate_key in seen_row_keys:
-                    continue
-                seen_row_keys.add(candidate_key)
-                if candidate_key in taken_keys:
-                    continue
-                if candidate_key != group_original_key and candidate_key in reserved_collision_keys:
-                    continue
-                chosen_key = candidate_key
-                chosen_code = group_candidate_codes[local_pos, beam_pos]
-                break
-            if chosen_key is None or chosen_code is None:
-                row_idx = int(group_rows[local_pos])
-                chosen_key = int(initial_keys[row_idx])
-                chosen_code = codes_array[row_idx]
-            row_idx = int(group_rows[local_pos])
-            if not np.array_equal(chosen_code, codes_array[row_idx]):
-                reassigned_item_count += 1
-            output_codes[row_idx] = chosen_code
-            taken_keys.add(int(chosen_key))
-            group_chosen_keys.append(int(chosen_key))
+    def _encode_candidate_keys_torch(candidate_codes_tensor: torch.Tensor) -> torch.Tensor:
+        candidate_keys_tensor = torch.zeros(
+            candidate_codes_tensor.shape[:-1],
+            device=candidate_codes_tensor.device,
+            dtype=torch.long,
+        )
+        for level_idx, size in enumerate(codebook_size):
+            candidate_keys_tensor = candidate_keys_tensor * int(size) + candidate_codes_tensor[..., level_idx].to(torch.long)
+        return candidate_keys_tensor
 
-        if len(set(group_chosen_keys)) == int(group_rows.shape[0]):
-            resolved_group_count += 1
-        else:
-            unresolved_group_count += 1
-        cursor += int(group_rows.shape[0])
-        if progress_idx == 1 or progress_idx % 5000 == 0 or progress_idx == collision_group_count:
-            logger.info(
-                (
-                    "RQ-KMeans collision reassignment progress: groups=%d/%d "
-                    "colliding_items=%d reassigned_items=%d resolved_groups=%d unresolved_groups=%d"
-                ),
-                int(progress_idx),
-                int(collision_group_count),
-                int(cursor),
-                int(reassigned_item_count),
-                int(resolved_group_count),
-                int(unresolved_group_count),
+    def _suffix_residual(batch_rows: np.ndarray, fixed_prefix_levels: int, current_codes: np.ndarray) -> np.ndarray:
+        residual = data[batch_rows].copy()
+        for level_idx in range(fixed_prefix_levels):
+            residual -= codebook_arrays[level_idx][current_codes[batch_rows, level_idx]]
+        return residual.astype(np.float32, copy=False)
+
+    def _run_suffix_pass(current_codes: np.ndarray, *, fixed_prefix_levels: int, pass_name: str) -> tuple[np.ndarray, dict[str, object]]:
+        fixed_prefix_levels = min(max(0, int(fixed_prefix_levels)), level_count - 1)
+        overflow_rows, large_bucket_count, overflow_item_count, bucket_counts = _overflow_rows_for_codes(current_codes)
+        before_stats = _summarize_code_collisions(current_codes)
+        if int(overflow_rows.shape[0]) == 0 or beam_width <= 1:
+            return current_codes.copy(), {
+                "pass": pass_name,
+                "fixed_prefix_levels": int(fixed_prefix_levels),
+                "large_bucket_count": int(large_bucket_count),
+                "overflow_item_count": int(overflow_item_count),
+                "reassigned_item_count": 0,
+                "unresolved_item_count": int(overflow_rows.shape[0]),
+                "assigned_to_unused_sid_count": 0,
+                "before_collision_ratio": float(before_stats["collision_ratio"]),
+                "after_collision_ratio": float(before_stats["collision_ratio"]),
+                "before_bucket_max": int(before_stats["bucket_max"]),
+                "after_bucket_max": int(before_stats["bucket_max"]),
+                "elapsed_sec": 0.0,
+            }
+
+        pass_started_at = time.perf_counter()
+        updated_codes = current_codes.copy()
+        used_keys = {key for key, count in bucket_counts.items() if count > 0}
+        used_keys_tensor = torch.from_numpy(np.asarray(sorted(used_keys), dtype=np.int64)).to(device=torch_device, dtype=torch.long)
+        suffix_codebooks = codebook_arrays[fixed_prefix_levels:]
+
+        reassigned_item_count = 0
+        assigned_to_unused_sid_count = 0
+        unresolved_item_count = 0
+        processed_count = 0
+        for start in range(0, int(overflow_rows.shape[0]), batch_size):
+            end = min(start + batch_size, int(overflow_rows.shape[0]))
+            batch_rows = overflow_rows[start:end]
+            suffix_input = _suffix_residual(batch_rows, fixed_prefix_levels, updated_codes)
+            suffix_codes, _ = _beam_candidate_rqkmeans_codes(
+                suffix_input,
+                suffix_codebooks,
+                beam_width=int(beam_width),
+                batch_size=int(batch_size),
+                device=torch_device,
+                logger=logger,
             )
+            candidate_codes = np.repeat(updated_codes[batch_rows, None, :], int(suffix_codes.shape[1]), axis=1)
+            candidate_codes[:, :, fixed_prefix_levels:] = suffix_codes
+            candidate_codes_tensor = torch.from_numpy(candidate_codes).to(device=torch_device, dtype=torch.long)
+            candidate_keys_tensor = _encode_candidate_keys_torch(candidate_codes_tensor)
+            used_positions = torch.searchsorted(used_keys_tensor, candidate_keys_tensor.reshape(-1)).reshape_as(candidate_keys_tensor)
+            in_range = used_positions < int(used_keys_tensor.numel())
+            matched = torch.zeros_like(in_range, dtype=torch.bool)
+            if bool(in_range.any().item()):
+                matched[in_range] = used_keys_tensor[used_positions[in_range]] == candidate_keys_tensor[in_range]
+            available = (~matched).detach().cpu().numpy()
+            candidate_keys = candidate_keys_tensor.detach().cpu().numpy().astype(np.int64, copy=False)
 
+            chosen_codes = updated_codes[batch_rows].copy()
+            assigned_mask = np.zeros(int(batch_rows.shape[0]), dtype=np.bool_)
+            batch_chosen_keys: set[int] = set()
+            for row_pos in range(int(batch_rows.shape[0])):
+                for beam_pos in np.flatnonzero(available[row_pos]).tolist():
+                    candidate_key = int(candidate_keys[row_pos, beam_pos])
+                    if candidate_key in batch_chosen_keys or candidate_key in used_keys:
+                        continue
+                    chosen_codes[row_pos] = candidate_codes[row_pos, beam_pos]
+                    assigned_mask[row_pos] = True
+                    batch_chosen_keys.add(candidate_key)
+                    break
+
+            updated_codes[batch_rows] = chosen_codes
+            assigned_count = int(assigned_mask.sum())
+            if assigned_count > 0:
+                assigned_keys = np.asarray(_encode_code_keys(chosen_codes[assigned_mask], codebook_size), dtype=np.int64)
+                used_keys.update(int(key) for key in assigned_keys.tolist())
+                used_keys_tensor = torch.from_numpy(np.asarray(sorted(used_keys), dtype=np.int64)).to(device=torch_device, dtype=torch.long)
+                reassigned_item_count += assigned_count
+                assigned_to_unused_sid_count += assigned_count
+            unresolved_item_count += int(batch_rows.shape[0]) - assigned_count
+            processed_count += int(batch_rows.shape[0])
+            if processed_count == int(batch_rows.shape[0]) or processed_count % 50000 == 0 or processed_count == int(overflow_rows.shape[0]):
+                logger.info(
+                    (
+                        "RQ-KMeans suffix reassignment progress: pass=%s fixed_prefix_levels=%d "
+                        "overflow_items=%d/%d assigned_to_unused_sid=%d unresolved_items=%d"
+                    ),
+                    pass_name,
+                    int(fixed_prefix_levels),
+                    int(processed_count),
+                    int(overflow_rows.shape[0]),
+                    int(assigned_to_unused_sid_count),
+                    int(unresolved_item_count),
+                )
+
+        after_stats = _summarize_code_collisions(updated_codes)
+        return updated_codes, {
+            "pass": pass_name,
+            "fixed_prefix_levels": int(fixed_prefix_levels),
+            "large_bucket_count": int(large_bucket_count),
+            "overflow_item_count": int(overflow_item_count),
+            "reassigned_item_count": int(reassigned_item_count),
+            "unresolved_item_count": int(unresolved_item_count),
+            "assigned_to_unused_sid_count": int(assigned_to_unused_sid_count),
+            "before_collision_ratio": float(before_stats["collision_ratio"]),
+            "after_collision_ratio": float(after_stats["collision_ratio"]),
+            "before_bucket_max": int(before_stats["bucket_max"]),
+            "after_bucket_max": int(after_stats["bucket_max"]),
+            "elapsed_sec": float(time.perf_counter() - pass_started_at),
+        }
+
+    primary_fixed_prefix_levels = max(level_count - 1, 0)
+    pass_stats: list[dict[str, object]] = []
+    output_codes, primary_stats = _run_suffix_pass(output_codes, fixed_prefix_levels=primary_fixed_prefix_levels, pass_name="primary")
+    pass_stats.append(primary_stats)
+    fallback_fixed_prefix_levels = max(level_count - 2, 0)
+    fallback_threshold = float(fallback_collision_ratio)
+    if (
+        fallback_fixed_prefix_levels < primary_fixed_prefix_levels
+        and fallback_threshold >= 0.0
+        and float(primary_stats["after_collision_ratio"]) > fallback_threshold
+    ):
+        output_codes, fallback_stats = _run_suffix_pass(output_codes, fixed_prefix_levels=fallback_fixed_prefix_levels, pass_name="fallback")
+        pass_stats.append(fallback_stats)
+
+    final_stats = _summarize_code_collisions(output_codes)
     final_keys = _encode_code_keys(output_codes, codebook_size)
-    final_order, final_collision_starts, final_collision_ends = _collect_collision_ranges(final_keys)
-    del final_order
-    final_collision_group_count = int(final_collision_starts.shape[0])
-    final_colliding_item_count = int(np.sum(final_collision_ends - final_collision_starts))
-    return CollisionReassignResult(
+    _, final_starts, final_ends = _collect_bucket_ranges(final_keys)
+    final_lengths = (final_ends - final_starts).astype(np.int64, copy=False)
+    final_large_bucket_count = int(np.sum(final_lengths > max_bucket_size))
+    total_overflow = int(sum(int(stats["overflow_item_count"]) for stats in pass_stats))
+    total_reassigned = int(sum(int(stats["reassigned_item_count"]) for stats in pass_stats))
+    total_unresolved = int(sum(int(stats["unresolved_item_count"]) for stats in pass_stats))
+    total_assigned_unused = int(sum(int(stats["assigned_to_unused_sid_count"]) for stats in pass_stats))
+    logger.info(
+        (
+            "RQ-KMeans suffix reassignment done: threshold=%d passes=%d overflow_items=%d "
+            "reassigned=%d unresolved=%d collision_ratio=%.4f->%.4f bucket_max=%d->%d elapsed=%.2fs"
+        ),
+        int(max_bucket_size),
+        int(len(pass_stats)),
+        int(total_overflow),
+        int(total_reassigned),
+        int(total_unresolved),
+        float(initial_stats["collision_ratio"]),
+        float(final_stats["collision_ratio"]),
+        int(initial_stats["bucket_max"]),
+        int(final_stats["bucket_max"]),
+        time.perf_counter() - started_at,
+    )
+    return LargeBucketReassignResult(
         codes=output_codes,
         stats={
             "enabled": True,
-            "collision_group_count": collision_group_count,
-            "colliding_item_count": colliding_item_count,
+            "reassign_strategy": "suffix_only",
+            "max_bucket_size": int(max_bucket_size),
             "candidate_beam_width": int(beam_width),
             "candidate_batch_size": int(batch_size),
-            "reassigned_item_count": int(reassigned_item_count),
-            "resolved_group_count": int(resolved_group_count),
-            "unresolved_group_count": int(unresolved_group_count),
-            "final_collision_group_count": int(final_collision_group_count),
-            "final_colliding_item_count": int(final_colliding_item_count),
+            "fallback_collision_ratio": float(fallback_collision_ratio),
+            "fixed_prefix_levels_primary": int(primary_fixed_prefix_levels),
+            "fixed_prefix_levels_fallback": int(fallback_fixed_prefix_levels),
+            "pass_stats": pass_stats,
+            "initial_bucket_max": int(initial_stats["bucket_max"]),
+            "initial_bucket_p95": float(initial_stats["bucket_p95"]),
+            "large_bucket_count": int(pass_stats[0]["large_bucket_count"]),
+            "overflow_item_count": int(total_overflow),
+            "reassigned_item_count": int(total_reassigned),
+            "unresolved_item_count": int(total_unresolved),
+            "assigned_to_unused_sid_count": int(total_assigned_unused),
+            "resolved_large_bucket_count": int(int(pass_stats[0]["large_bucket_count"]) - final_large_bucket_count),
+            "unresolved_large_bucket_count": int(final_large_bucket_count),
+            "initial_collision_ratio": float(initial_stats["collision_ratio"]),
+            "final_collision_ratio": float(final_stats["collision_ratio"]),
+            "final_bucket_max": int(final_stats["bucket_max"]),
+            "final_bucket_p95": float(final_stats["bucket_p95"]),
             "elapsed_sec": float(time.perf_counter() - started_at),
         },
     )
+
 
 
 def _sample_rows(
@@ -983,7 +944,8 @@ def fit_rqkmeans(
             f"Unsupported cluster_method={config.cluster_method!r}. Expected 'kmeans' or 'balanced_kmeans'."
         )
 
-    data, preprocessing_metadata, transform_arrays = _preprocess_rqkmeans_data(data, config)
+    preprocessing_metadata: dict[str, float | int | str | bool] = {"method": "none"}
+    transform_arrays: dict[str, np.ndarray] = {}
     residual = data.copy()
     all_codes: list[np.ndarray] = []
     codebooks: list[np.ndarray] = []
@@ -996,26 +958,7 @@ def fit_rqkmeans(
             raise ValueError(
                 f"Codebook size at level {level_idx + 1} exceeds item count: k={cluster_count} items={data.shape[0]}"
             )
-        if bool(config.residual_l2_normalize):
-            residual_norm_stats = _l2_normalize_rows_inplace(
-                residual,
-                eps=float(config.residual_l2_eps),
-            )
-            level_input = residual
-            LOGGER.info(
-                (
-                    "RQ-KMeans residual normalized: level=%d/%d norm_mean=%.6f "
-                    "norm_p50=%.6f norm_p95=%.6f"
-                ),
-                int(level_idx + 1),
-                int(config.num_codebooks),
-                float(residual_norm_stats["norm_mean"]),
-                float(residual_norm_stats["norm_p50"]),
-                float(residual_norm_stats["norm_p95"]),
-            )
-        else:
-            level_input = residual
-            residual_norm_stats = {}
+        level_input = residual
         if str(config.cluster_method) == "kmeans":
             centers, labels = _fit_level_kmeans(
                 data=level_input,
@@ -1043,8 +986,6 @@ def fit_rqkmeans(
             "usage_ratio": float(used_codes / int(cluster_count)),
             "elapsed_sec": float(time.perf_counter() - level_started_at),
         }
-        for key, value in residual_norm_stats.items():
-            usage_entry[f"input_{key}"] = float(value)
         level_usage.append(usage_entry)
         LOGGER.info(
             (

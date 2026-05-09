@@ -2,7 +2,7 @@ device: cuda
 mm_emb_id:
   - "81"
 batch_size: 2048
-max_behavior_len: 101
+max_len: 101
 maxlen: 101
 hidden_units: 32
 num_blocks: 1

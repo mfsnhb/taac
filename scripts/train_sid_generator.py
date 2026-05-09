@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import logging
-import time
 from dataclasses import asdict
 from pathlib import Path
 
@@ -14,19 +13,22 @@ from _bootstrap import bootstrap
 bootstrap()
 
 from src.generative.dataset import (
-    DenseEventTrainDataset,
+    GSTTrainDataset,
     EncoderDecoderTrainDataset,
-    build_dense_event_target_logq,
+    build_next_item_target_logq,
     identity_collate,
 )
 from src.generative.script_utils import (
     build_generative_model,
-    load_item_embedding_store,
     load_sid_runtime,
+    load_target_logq_cache,
     resolve_generative_lengths,
+    resolve_item_feature_lookup_from_config,
+    resolve_logq_cache_path,
     resolve_user_feature_store_from_config,
+    save_target_logq_cache,
 )
-from src.generative.trainer import train_one_epoch, train_one_epoch_dense_event_decoder
+from src.generative.trainer import train_one_epoch, train_one_epoch_gst
 from src.utils.config import load_yaml
 from src.utils.io import dump_json
 from src.utils.logging import setup_logging
@@ -37,11 +39,15 @@ def _resolve_path(path: str | Path) -> Path:
     return Path(path).expanduser().resolve()
 
 
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--seq-path", required=True)
     parser.add_argument("--item-sid-path", required=True)
-    parser.add_argument("--item-embedding-path")
+    parser.add_argument("--item-feat-path")
+    parser.add_argument("--indexer-path")
+    parser.add_argument("--mm81-emb-path")
+    parser.add_argument("--mm82-emb-path")
     parser.add_argument("--user-feat-path")
     parser.add_argument(
         "--config",
@@ -61,7 +67,10 @@ def main() -> None:
     config_path = _resolve_path(args.config)
     seq_path = _resolve_path(args.seq_path)
     item_sid_path = _resolve_path(args.item_sid_path)
-    item_embedding_arg_path = _resolve_path(args.item_embedding_path) if args.item_embedding_path else None
+    item_feat_arg_path = _resolve_path(args.item_feat_path) if args.item_feat_path else None
+    indexer_arg_path = _resolve_path(args.indexer_path) if args.indexer_path else None
+    mm81_emb_arg_path = _resolve_path(args.mm81_emb_path) if args.mm81_emb_path else None
+    mm82_emb_arg_path = _resolve_path(args.mm82_emb_path) if args.mm82_emb_path else None
     output_path = _resolve_path(args.output_path)
     resume_checkpoint_path = _resolve_path(args.resume_checkpoint) if args.resume_checkpoint else None
     user_feat_arg_path = _resolve_path(args.user_feat_path) if args.user_feat_path else None
@@ -79,7 +88,7 @@ def main() -> None:
     unknown_sid_item_count = sid_runtime.unknown_sid_item_count
     sid_vocab_sizes = sid_runtime.sid_vocab_sizes
     token_layout = sid_runtime.token_layout
-    max_behavior_len, model_max_seq_len = resolve_generative_lengths(
+    max_len, model_max_seq_len = resolve_generative_lengths(
         architecture=architecture,
         token_layout=token_layout,
         config=config,
@@ -131,14 +140,16 @@ def main() -> None:
     early_stop_min_delta = max(0.0, early_stop_min_delta)
     early_stop_min_epochs = max(1, early_stop_min_epochs)
 
-    item_embedding_store = None
+    item_feature_lookup = None
+    item_feat_path = None
+    indexer_path = None
     if architecture == "encoder_decoder":
         dataset = EncoderDecoderTrainDataset(
             seq_path=str(seq_path),
             item_to_sid=item_to_sid,
             token_layout=token_layout,
             user_feature_store=user_feature_store,
-            max_behavior_len=max_behavior_len,
+            max_len=max_len,
             max_seq_len=model_max_seq_len,
             batch_size=train_batch_size,
             scanner_batch_size=scanner_batch_size,
@@ -155,7 +166,7 @@ def main() -> None:
         logger.info(
             (
                 "Training from streaming seq parquet: seq_path=%s scanner_batch_size=%d train_batch_size=%d "
-                "num_workers=%d click_action=%d architecture=%s max_behavior_len=%d model_max_seq_len=%d"
+                "num_workers=%d click_action=%d architecture=%s max_len=%d model_max_seq_len=%d"
             ),
             seq_path,
             scanner_batch_size,
@@ -163,90 +174,81 @@ def main() -> None:
             int(args.num_workers),
             int(args.click_action),
             architecture,
-            int(max_behavior_len),
+            int(max_len),
             int(model_max_seq_len),
         )
     else:
-        item_embedding_path = (
-            str(item_embedding_arg_path)
-            if item_embedding_arg_path is not None
-            else str(_resolve_path(str(config.get("item_embedding_path"))))
-            if config.get("item_embedding_path")
-            else None
+        item_feature_lookup, item_feat_path, indexer_path = resolve_item_feature_lookup_from_config(
+            config=config,
+            item_feat_arg_path=item_feat_arg_path,
+            indexer_arg_path=indexer_arg_path,
+            mm81_emb_arg_path=mm81_emb_arg_path,
+            mm82_emb_arg_path=mm82_emb_arg_path,
+            item_ids=list(item_to_sid.keys()),
+            scanner_batch_size=scanner_batch_size,
         )
-        if not item_embedding_path:
-            raise ValueError("decoder_only architecture requires --item-embedding-path or config.item_embedding_path.")
-        item_embedding_store = load_item_embedding_store(item_embedding_path)
-        logger.info(
-            "Item embedding store loaded: path=%s item_count=%d dim=%d",
-            item_embedding_path,
-            item_embedding_store.item_count,
-            item_embedding_store.embedding_dim,
-        )
-        if int(config.get("infonce_num_embedding_hard_negatives", 0)) > 0:
-            neighbor_cache_path = config.get("embedding_neighbor_cache_path")
-            if neighbor_cache_path:
-                neighbor_cache_path = _resolve_path(str(neighbor_cache_path))
-            neighbor_count = int(config.get("embedding_neighbor_count", 64))
-            if neighbor_cache_path and item_embedding_store.load_neighbor_cache(neighbor_cache_path):
-                logger.info(
-                    "Embedding neighbor cache loaded: path=%s item_count=%d neighbor_count=%d",
-                    neighbor_cache_path,
-                    item_embedding_store.item_count,
-                    int(item_embedding_store.neighbor_item_ids.shape[1]),
-                )
-            else:
-                logger.info(
-                    "Building embedding neighbor cache: path=%s item_count=%d neighbor_count=%d batch_size=%d device=%s",
-                    neighbor_cache_path,
-                    item_embedding_store.item_count,
-                    neighbor_count,
-                    int(config.get("embedding_neighbor_build_batch_size", 1024)),
-                    str(config.get("embedding_neighbor_build_device", config.get("device", "cuda"))),
-                )
-                item_embedding_store.build_neighbor_cache(
-                    neighbor_count=neighbor_count,
-                    batch_size=int(config.get("embedding_neighbor_build_batch_size", 1024)),
-                    device=str(config.get("embedding_neighbor_build_device", config.get("device", "cuda"))),
-                    cache_path=neighbor_cache_path,
-                )
-                logger.info(
-                    "Embedding neighbor cache ready: path=%s item_count=%d neighbor_count=%d",
-                    neighbor_cache_path,
-                    item_embedding_store.item_count,
-                    int(item_embedding_store.neighbor_item_ids.shape[1]),
-                )
-        target_logq = None
-        if bool(config.get("logq_debias", True)):
-            target_logq = build_dense_event_target_logq(
-                seq_path=str(seq_path),
-                item_to_sid=item_to_sid,
-                max_behavior_len=max_behavior_len,
-                click_action=int(args.click_action),
-                scanner_batch_size=scanner_batch_size,
+        if item_feature_lookup is not None:
+            logger.info(
+                "Item feature lookup loaded: item_feat_path=%s indexer_path=%s items=%d features=%s",
+                item_feat_path,
+                indexer_path,
+                int(item_feature_lookup.item_ids.numel()),
+                list(item_feature_lookup.feature_ids),
             )
             logger.info(
-                "DenseEvent LogQ debias enabled: unique_items=%d supervised_positions=%d min_logq=%.6f",
+                "Item dense feature lookup loaded: mm81_dim=%d mm82_dim=%d",
+                int(item_feature_lookup.mm81_dim),
+                int(item_feature_lookup.mm82_dim),
+        )
+        target_logq = None
+        sampling_power = float(config.get("sampling_power", 0.75))
+        resolved_logq_cache_path = resolve_logq_cache_path(config.get("logq_cache_path"))
+        if bool(config.get("logq_debias", True)):
+            if resolved_logq_cache_path is not None and resolved_logq_cache_path.exists():
+                try:
+                    target_logq = load_target_logq_cache(resolved_logq_cache_path, sampling_power=sampling_power)
+                    logger.info("GST LogQ cache loaded: path=%s", resolved_logq_cache_path)
+                except ValueError as exc:
+                    logger.info("GST LogQ cache rebuild required: path=%s reason=%s", resolved_logq_cache_path, exc)
+            if target_logq is None:
+                target_logq = build_next_item_target_logq(
+                    seq_path=str(seq_path),
+                    max_len=max_len,
+                    scanner_batch_size=scanner_batch_size,
+                    sampling_power=sampling_power,
+                )
+                if resolved_logq_cache_path is not None:
+                    save_target_logq_cache(
+                        resolved_logq_cache_path,
+                        target_logq,
+                        seq_path=seq_path,
+                        max_len=max_len,
+                        item_sid_path=item_sid_path,
+                    )
+                    logger.info("GST LogQ cache saved: path=%s", resolved_logq_cache_path)
+            logger.info(
+                "GST LogQ debias enabled: unique_items=%d supervised_positions=%d min_logq=%.6f sampling_power=%.4f sampling_items=%d",
                 target_logq.unique_item_count,
                 target_logq.supervised_position_count,
                 target_logq.min_logq,
+                target_logq.sampling_power,
+                int(target_logq.sampling_item_ids.numel()),
             )
-        dataset = DenseEventTrainDataset(
+        dataset = GSTTrainDataset(
             seq_path=str(seq_path),
             item_to_sid=item_to_sid,
             user_feature_store=user_feature_store,
-            item_embedding_store=item_embedding_store,
-            max_behavior_len=max_behavior_len,
+            max_len=max_len,
             batch_size=train_batch_size,
             scanner_batch_size=scanner_batch_size,
             click_action=int(args.click_action),
             time_gap_bucket_count=int(config.get("time_gap_bucket_count", 64)),
-            target_item_logq=None if target_logq is None else target_logq.item_logq,
-            min_target_logq=None if target_logq is None else target_logq.min_logq,
+            item_logq=None if target_logq is None else target_logq.item_logq,
+            min_logq=None if target_logq is None else target_logq.min_logq,
+            negative_sampling_item_ids=None if target_logq is None else target_logq.sampling_item_ids,
+            negative_sampling_probs=None if target_logq is None else target_logq.sampling_probs,
+            exposure_negative_loss_weight=float(config.get("exposure_negative_loss_weight", 0.2)),
             infonce_num_negatives=int(config.get("infonce_num_negatives", 0)),
-            infonce_num_random_negatives=None if config.get("infonce_num_random_negatives") is None else int(config.get("infonce_num_random_negatives", 0)),
-            infonce_num_batch_hard_negatives=int(config.get("infonce_num_batch_hard_negatives", 0)),
-            infonce_num_embedding_hard_negatives=int(config.get("infonce_num_embedding_hard_negatives", 0)),
         )
         loader = DataLoader(
             dataset,
@@ -259,7 +261,7 @@ def main() -> None:
         logger.info(
             (
                 "Training from raw seq: seq_path=%s scanner_batch_size=%d train_batch_size=%d "
-                "num_workers=%d click_action=%d architecture=%s max_behavior_len=%d model_max_seq_len=%d "
+                "num_workers=%d click_action=%d architecture=%s max_len=%d model_max_seq_len=%d "
                 "sid_levels=%d"
             ),
             seq_path,
@@ -268,7 +270,7 @@ def main() -> None:
             int(args.num_workers),
             int(args.click_action),
             architecture,
-            int(max_behavior_len),
+            int(max_len),
             int(model_max_seq_len),
             len(sid_vocab_sizes),
         )
@@ -280,7 +282,8 @@ def main() -> None:
         action_vocab_size=action_vocab_size,
         max_seq_len=model_max_seq_len,
         user_feature_store=user_feature_store,
-        item_embedding_store=item_embedding_store,
+        item_feature_lookup=item_feature_lookup,
+        item_tower_role="retrieval",
     ).to(config["device"])
     total_params = sum(int(parameter.numel()) for parameter in model.parameters())
     trainable_params = sum(int(parameter.numel()) for parameter in model.parameters() if parameter.requires_grad)
@@ -324,14 +327,12 @@ def main() -> None:
                 logger=logger,
             )
         else:
-            if item_embedding_store is None:
-                raise RuntimeError("decoder_only training requires item_embedding_store.")
-            last_report = train_one_epoch_dense_event_decoder(
+            last_report = train_one_epoch_gst(
                 model=model,
                 loader=loader,
                 optimizer=optimizer,
                 device=str(config["device"]),
-                item_embedding_store=item_embedding_store,
+                item_feature_lookup=item_feature_lookup,
                 sid_loss_weight=float(config.get("sid_loss_weight", 1.0)),
                 infonce_loss_weight=float(config.get("infonce_loss_weight", 1.0)),
                 infonce_temperature=float(config.get("infonce_temperature", 0.1)),
@@ -431,21 +432,28 @@ def main() -> None:
         metrics["token_vocab_size"] = int(token_layout.total_vocab_size)
         metrics["sid_vocab_sizes"] = [int(size) for size in sid_vocab_sizes]
         metrics["inferred_sid_codebook_sizes"] = [int(size) - 1 for size in sid_vocab_sizes]
-        metrics["max_behavior_len"] = int(max_behavior_len)
+        metrics["max_len"] = int(max_len)
         metrics["model_max_seq_len"] = int(model_max_seq_len)
         metrics["gradient_checkpointing"] = bool(config.get("gradient_checkpointing", False))
         if architecture == "encoder_decoder":
             metrics["exposure_negative_loss_weight"] = float(exposure_negative_loss_weight)
         else:
-            metrics["item_embedding_dim"] = int(item_embedding_store.embedding_dim) if item_embedding_store is not None else None
+            metrics["item_embedding_dim"] = int(getattr(model, "item_embedding_dim", 0))
+            metrics["use_item_tower"] = bool(config.get("use_item_tower", False))
+            metrics["item_tower_item_hash_size"] = int(config.get("item_tower_item_hash_size", 1_000_003))
+            metrics["item_tower_item_id_dim"] = int(config.get("item_tower_item_id_dim", 0))
+            metrics["item_tower_sparse_base_dim"] = int(config.get("item_tower_sparse_base_dim", 0))
+            metrics["item_feat_path"] = item_feat_path
+            metrics["indexer_path"] = indexer_path
+            metrics["item_feature_ids"] = None if item_feature_lookup is None else list(item_feature_lookup.feature_ids)
             metrics["sid_loss_weight"] = float(config.get("sid_loss_weight", 1.0))
             metrics["infonce_loss_weight"] = float(config.get("infonce_loss_weight", 1.0))
             metrics["infonce_temperature"] = float(config.get("infonce_temperature", 0.1))
             metrics["infonce_num_negatives"] = int(config.get("infonce_num_negatives", 0))
-            metrics["infonce_num_random_negatives"] = None if config.get("infonce_num_random_negatives") is None else int(config.get("infonce_num_random_negatives", 0))
-            metrics["infonce_num_batch_hard_negatives"] = int(config.get("infonce_num_batch_hard_negatives", 0))
-            metrics["infonce_num_embedding_hard_negatives"] = int(config.get("infonce_num_embedding_hard_negatives", 0))
+            metrics["sampling_power"] = float(config.get("sampling_power", 0.75))
+            metrics["exposure_negative_loss_weight"] = float(config.get("exposure_negative_loss_weight", 0.2))
             metrics["logq_debias"] = bool(config.get("logq_debias", True))
+            metrics["logq_cache_path"] = None if resolved_logq_cache_path is None else str(resolved_logq_cache_path)
             metrics["logq_unique_item_count"] = None if target_logq is None else int(target_logq.unique_item_count)
             metrics["logq_supervised_position_count"] = None if target_logq is None else int(target_logq.supervised_position_count)
             metrics["logq_min"] = None if target_logq is None else float(target_logq.min_logq)
@@ -454,7 +462,7 @@ def main() -> None:
         metrics["training_objective"] = (
             "next_click_encoder_decoder_sid_teacher_forcing"
             if architecture == "encoder_decoder"
-            else "dense_event_decoder_only_with_hierarchical_sid_and_infonce"
+            else "gst_hierarchical_sid_and_infonce"
         )
         metrics["seq_path"] = str(seq_path)
         dump_json(metrics_path, metrics)

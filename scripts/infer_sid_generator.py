@@ -13,20 +13,20 @@ from _bootstrap import bootstrap
 bootstrap()
 
 from src.generative.dataset import (
-    DenseEventLastClickEvalDataset,
+    GSTLastClickEvalDataset,
     EncoderDecoderEvalDataset,
     identity_collate,
 )
 from src.generative.decoder import SidDecoder
 from src.generative.inference import (
-    predict_topk_items_dense_event,
+    predict_topk_items_gst,
     predict_topk_items_encoder_decoder,
 )
 from src.generative.script_utils import (
     build_generative_model,
-    load_item_embedding_store,
     load_sid_runtime,
     resolve_generative_lengths,
+    resolve_item_feature_lookup_from_config,
     resolve_user_feature_store_from_config,
 )
 from src.utils.config import load_yaml
@@ -38,13 +38,36 @@ def _resolve_path(path: str | Path) -> Path:
     return Path(path).expanduser().resolve()
 
 
+def _config_bool(config: dict[str, object], key: str, default: bool) -> bool:
+    value = config.get(key, default)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() not in {"0", "false", "no", "off"}
+    return bool(value)
+
+
+def _resolve_dense_rerank_mode(config: dict[str, object]) -> str:
+    if not _config_bool(config, "dense_rerank", True):
+        return "none"
+    mode = str(config.get("dense_rerank_mode", "dense")).strip().lower()
+    if mode in {"off", "false", "none", "no"}:
+        return "none"
+    if mode not in {"dense", "hybrid"}:
+        raise ValueError(f"Unsupported dense_rerank_mode={mode!r}.")
+    return mode
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--seq-path", required=True)
     parser.add_argument("--item-sid-path", required=True)
     parser.add_argument("--sid-to-items-path", required=True)
     parser.add_argument("--checkpoint", required=True)
-    parser.add_argument("--item-embedding-path")
+    parser.add_argument("--item-feat-path")
+    parser.add_argument("--indexer-path")
+    parser.add_argument("--mm81-emb-path")
+    parser.add_argument("--mm82-emb-path")
     parser.add_argument("--user-feat-path")
     parser.add_argument(
         "--config",
@@ -65,13 +88,18 @@ def main() -> None:
     checkpoint_path = _resolve_path(args.checkpoint)
     output_path = _resolve_path(args.output_path)
     seq_path = _resolve_path(args.seq_path)
-    item_embedding_arg_path = _resolve_path(args.item_embedding_path) if args.item_embedding_path else None
+    item_feat_arg_path = _resolve_path(args.item_feat_path) if args.item_feat_path else None
+    indexer_arg_path = _resolve_path(args.indexer_path) if args.indexer_path else None
+    mm81_emb_arg_path = _resolve_path(args.mm81_emb_path) if args.mm81_emb_path else None
+    mm82_emb_arg_path = _resolve_path(args.mm82_emb_path) if args.mm82_emb_path else None
     user_feat_arg_path = _resolve_path(args.user_feat_path) if args.user_feat_path else None
 
     setup_logging()
     logger = logging.getLogger(__name__)
     config = load_yaml(config_path)
     architecture = str(config.get("architecture", "encoder_decoder")).strip().lower()
+    dense_rerank_mode = _resolve_dense_rerank_mode(config)
+    dense_rerank_alpha = float(config.get("dense_rerank_alpha", 1.0))
 
     eval_batch_size = int(config["batch_size"])
     scanner_batch_size = int(args.scanner_batch_size) if args.scanner_batch_size is not None else eval_batch_size
@@ -83,7 +111,7 @@ def main() -> None:
     unknown_sid_item_count = sid_runtime.unknown_sid_item_count
     sid_vocab_sizes = sid_runtime.sid_vocab_sizes
     token_layout = sid_runtime.token_layout
-    max_behavior_len, model_max_seq_len = resolve_generative_lengths(
+    max_len, model_max_seq_len = resolve_generative_lengths(
         architecture=architecture,
         token_layout=token_layout,
         config=config,
@@ -119,7 +147,7 @@ def main() -> None:
         sid_to_items=sid_to_items,
         fallback_items=fallback_items,
     )
-    item_embedding_store = None
+    item_feature_lookup = None
 
     if architecture == "encoder_decoder":
         dataset = EncoderDecoderEvalDataset(
@@ -127,7 +155,7 @@ def main() -> None:
             item_to_sid=item_to_sid,
             token_layout=token_layout,
             user_feature_store=user_feature_store,
-            max_behavior_len=max_behavior_len,
+            max_len=max_len,
             max_seq_len=model_max_seq_len,
             batch_size=eval_batch_size,
             scanner_batch_size=scanner_batch_size,
@@ -144,7 +172,7 @@ def main() -> None:
         logger.info(
             (
                 "Encoder-decoder inference from seq parquet: seq_path=%s batch_size=%d top_k=%d beam_size=%d "
-                "click_action=%d num_workers=%d max_behavior_len=%d model_max_seq_len=%d"
+                "click_action=%d num_workers=%d max_len=%d model_max_seq_len=%d"
             ),
             seq_path,
             eval_batch_size,
@@ -152,31 +180,37 @@ def main() -> None:
             int(args.beam_size),
             int(args.click_action),
             int(args.num_workers),
-            int(max_behavior_len),
+            int(max_len),
             int(model_max_seq_len),
         )
     else:
-        item_embedding_path = (
-            str(item_embedding_arg_path)
-            if item_embedding_arg_path is not None
-            else str(_resolve_path(str(config.get("item_embedding_path"))))
-            if config.get("item_embedding_path")
-            else None
+        item_feature_lookup, item_feat_path, indexer_path = resolve_item_feature_lookup_from_config(
+            config=config,
+            item_feat_arg_path=item_feat_arg_path,
+            indexer_arg_path=indexer_arg_path,
+            mm81_emb_arg_path=mm81_emb_arg_path,
+            mm82_emb_arg_path=mm82_emb_arg_path,
+            item_ids=list(item_to_sid.keys()),
+            scanner_batch_size=scanner_batch_size,
         )
-        if not item_embedding_path:
-            raise ValueError("decoder_only architecture requires --item-embedding-path or config.item_embedding_path.")
-        item_embedding_store = load_item_embedding_store(item_embedding_path)
-        logger.info(
-            "Item embedding store loaded: path=%s item_count=%d dim=%d",
-            item_embedding_path,
-            item_embedding_store.item_count,
-            item_embedding_store.embedding_dim,
-        )
-        dataset = DenseEventLastClickEvalDataset(
+        if item_feature_lookup is not None:
+            logger.info(
+                "Item feature lookup loaded: item_feat_path=%s indexer_path=%s items=%d features=%s",
+                item_feat_path,
+                indexer_path,
+                int(item_feature_lookup.item_ids.numel()),
+                list(item_feature_lookup.feature_ids),
+            )
+            logger.info(
+                "Item dense feature lookup loaded: mm81_dim=%d mm82_dim=%d",
+                int(item_feature_lookup.mm81_dim),
+                int(item_feature_lookup.mm82_dim),
+            )
+        dataset = GSTLastClickEvalDataset(
             seq_path=str(seq_path),
             item_to_sid=item_to_sid,
             user_feature_store=user_feature_store,
-            max_behavior_len=max_behavior_len,
+            max_len=max_len,
             batch_size=eval_batch_size,
             scanner_batch_size=scanner_batch_size,
             click_action=int(args.click_action),
@@ -193,15 +227,18 @@ def main() -> None:
         logger.info(
             (
                 "Inference from raw seq: seq_path=%s batch_size=%d top_k=%d beam_size=%d "
-                "click_action=%d num_workers=%d max_behavior_len=%d model_max_seq_len=%d"
+                "dense_rerank_mode=%s dense_rerank_alpha=%.4f click_action=%d num_workers=%d "
+                "max_len=%d model_max_seq_len=%d"
             ),
             seq_path,
             eval_batch_size,
             int(args.top_k),
             int(args.beam_size),
+            dense_rerank_mode,
+            float(dense_rerank_alpha),
             int(args.click_action),
             int(args.num_workers),
-            int(max_behavior_len),
+            int(max_len),
             int(model_max_seq_len),
         )
     model = build_generative_model(
@@ -211,7 +248,7 @@ def main() -> None:
         action_vocab_size=action_vocab_size,
         max_seq_len=model_max_seq_len,
         user_feature_store=user_feature_store,
-        item_embedding_store=item_embedding_store,
+        item_feature_lookup=item_feature_lookup,
     ).to(config["device"])
     state_dict = torch.load(checkpoint_path, map_location=torch.device(config["device"]))
     model.load_state_dict(state_dict)
@@ -264,13 +301,16 @@ def main() -> None:
                 click_action=int(args.click_action),
             )
         else:
-            predictions, _ = predict_topk_items_dense_event(
+            predictions, _ = predict_topk_items_gst(
                 model=model,
                 batch=model_batch,
                 decoder=decoder,
-                item_embedding_store=item_embedding_store,
+                item_feature_lookup=item_feature_lookup,
                 top_k=int(args.top_k),
                 beam_size=max(1, int(args.beam_size)),
+                rerank=bool(dense_rerank_mode != "none"),
+                rerank_mode=dense_rerank_mode,
+                hybrid_dense_weight=float(dense_rerank_alpha),
             )
 
         batch_size = len(predictions)

@@ -15,10 +15,10 @@ def main() -> None:
     parser.add_argument("--project-root", default=Path(__file__).resolve().parents[1])
     parser.add_argument("--data-path", required=True)
     parser.add_argument("--run-name", default="baseline_run")
-    parser.add_argument("--max-behavior-len", type=int)
+    parser.add_argument("--max-len", type=int)
     parser.add_argument("--maxlen", type=int, default=None)
     args = parser.parse_args()
-    maxlen = int(args.max_behavior_len) if args.max_behavior_len is not None else int(args.maxlen or 101)
+    maxlen = int(args.max_len) if args.max_len is not None else int(args.maxlen or 101)
 
     project_root = Path(args.project_root).resolve()
     baseline_root = project_root / "external" / "baseline_2025"

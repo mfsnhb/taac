@@ -14,12 +14,11 @@ bootstrap()
 
 from src.semantic_id.embedding_loader import load_indexer_item_map, load_precomputed_tokenizer_embeddings, load_tokenizer_embeddings
 from src.semantic_id.index import build_sid_to_items, summarize_sid_collisions
-from src.semantic_id.rqkmeans import fit_rqkmeans, reassign_colliding_rqkmeans_codes, rqkmeans_config_from_dict
+from src.semantic_id.rqkmeans import fit_rqkmeans, reassign_large_bucket_rqkmeans_codes, rqkmeans_config_from_dict
 from src.semantic_id.script_utils import (
     append_unknown_sid_items,
     build_item_sid_table,
     infer_sid_level_count,
-    resolve_input_l2_normalize,
     resolve_rqkmeans_checkpoint_path,
     resolve_rqkmeans_semantic_paths,
     summarize_level_usage,
@@ -88,8 +87,6 @@ def main() -> None:
     setup_logging()
     logger = logging.getLogger(__name__)
     config_dict = load_yaml(args.config)
-    input_l2_normalize = resolve_input_l2_normalize(config_dict)
-
     project_root = _resolve_path(args.project_root)
     output_path = resolve_rqkmeans_checkpoint_path(
         project_root=project_root,
@@ -126,7 +123,7 @@ def main() -> None:
             indexer_path=indexer_path,
             mm_emb_batch_size=int(args.mm_emb_batch_size or config_dict.get("mm_emb_batch_size", 200000)),
             mm_scan_log_every=int(args.mm_scan_log_every or config_dict.get("mm_scan_log_every", 20)),
-            l2_normalize=bool(input_l2_normalize),
+            l2_normalize=False,
         )
 
     logger.info(
@@ -160,7 +157,6 @@ def main() -> None:
             "item_count": int(bundle.embeddings.shape[0]),
             "input_dim": int(bundle.embeddings.shape[1]),
             "preprocessing": bundle.metadata,
-            "input_l2_normalize": bool(input_l2_normalize) if embedding_path is None else None,
         },
         "rqkmeans": {
             "cluster_method": str(config.cluster_method),
@@ -175,15 +171,10 @@ def main() -> None:
             "random_state": int(config.random_state),
             "device": str(config.device),
             "tol": float(config.tol),
-            "rotation_method": str(config.rotation_method),
-            "rotation_sample_size": int(config.rotation_sample_size),
-            "rotation_whiten": bool(config.rotation_whiten),
-            "rotation_eps": float(config.rotation_eps),
-            "residual_l2_normalize": bool(config.residual_l2_normalize),
-            "residual_l2_eps": float(config.residual_l2_eps),
-            "collision_reassign_enabled": bool(config_dict.get("collision_reassign_enabled", False)),
-            "collision_reassign_beam_width": int(config_dict.get("collision_reassign_beam_width", 8)),
-            "collision_reassign_batch_size": int(config_dict.get("collision_reassign_batch_size", 1024)),
+            "large_bucket_reassign_max_bucket_size": int(config_dict.get("large_bucket_reassign_max_bucket_size", 32)),
+            "large_bucket_reassign_beam_width": int(config_dict.get("large_bucket_reassign_beam_width", 128)),
+            "large_bucket_reassign_batch_size": int(config_dict.get("large_bucket_reassign_batch_size", 1024)),
+            "large_bucket_reassign_fallback_collision_ratio": float(config_dict.get("large_bucket_reassign_fallback_collision_ratio", 0.20)),
         },
     }
     write_run_manifest(logger=logger, path=manifest_path, manifest=manifest)
@@ -195,36 +186,44 @@ def main() -> None:
         for item_id, sid_values in zip(bundle.item_ids, assigned_codes.tolist())
     }
     initial_collision_stats = summarize_sid_collisions(initial_item_to_sid)
-    collision_reassign_enabled = bool(config_dict.get("collision_reassign_enabled", False))
-    collision_reassign_stats: dict[str, float | int | bool] = {
+    large_bucket_max_bucket_size = int(config_dict.get("large_bucket_reassign_max_bucket_size", 32))
+    large_bucket_beam_width = int(config_dict.get("large_bucket_reassign_beam_width", 128))
+    large_bucket_batch_size = int(config_dict.get("large_bucket_reassign_batch_size", 1024))
+    large_bucket_fallback_collision_ratio = float(config_dict.get("large_bucket_reassign_fallback_collision_ratio", 0.20))
+    large_bucket_reassign_stats: dict[str, float | int | bool] = {
         "enabled": False,
-        "collision_group_count": 0,
-        "colliding_item_count": 0,
-        "candidate_beam_width": int(config_dict.get("collision_reassign_beam_width", 8)),
-        "candidate_batch_size": int(config_dict.get("collision_reassign_batch_size", 1024)),
+        "max_bucket_size": large_bucket_max_bucket_size,
+        "candidate_beam_width": large_bucket_beam_width,
+        "candidate_batch_size": large_bucket_batch_size,
+        "fallback_collision_ratio": large_bucket_fallback_collision_ratio,
+        "reassign_strategy": "suffix_only",
+        "initial_bucket_max": 0,
+        "initial_bucket_p95": 0.0,
+        "large_bucket_count": 0,
+        "overflow_item_count": 0,
         "reassigned_item_count": 0,
-        "resolved_group_count": 0,
-        "unresolved_group_count": 0,
+        "unresolved_item_count": 0,
+        "resolved_large_bucket_count": 0,
+        "unresolved_large_bucket_count": 0,
+        "final_bucket_max": 0,
+        "final_bucket_p95": 0.0,
         "elapsed_sec": 0.0,
     }
-    if collision_reassign_enabled:
-        if fit_result.transform_arrays or bool(config.residual_l2_normalize):
-            raise ValueError(
-                "collision_reassign_enabled is not supported together with RQ-KMeans rotation/residual normalization."
-            )
-        reassign_result = reassign_colliding_rqkmeans_codes(
-            bundle.embeddings,
-            item_ids=bundle.item_ids,
-            codebooks=fit_result.codebooks,
-            codes=assigned_codes,
-            codebook_size=config.codebook_size,
-            beam_width=int(config_dict.get("collision_reassign_beam_width", 8)),
-            batch_size=int(config_dict.get("collision_reassign_batch_size", 1024)),
-            device=str(config.device),
-            logger=logger,
-        )
-        assigned_codes = reassign_result.codes
-        collision_reassign_stats = reassign_result.stats
+    large_bucket_result = reassign_large_bucket_rqkmeans_codes(
+        bundle.embeddings,
+        item_ids=bundle.item_ids,
+        codebooks=fit_result.codebooks,
+        codes=assigned_codes,
+        codebook_size=config.codebook_size,
+        max_bucket_size=large_bucket_max_bucket_size,
+        beam_width=large_bucket_beam_width,
+        batch_size=large_bucket_batch_size,
+        fallback_collision_ratio=large_bucket_fallback_collision_ratio,
+        device=str(config.device),
+        logger=logger,
+    )
+    assigned_codes = large_bucket_result.codes
+    large_bucket_reassign_stats = large_bucket_result.stats
     item_to_sid = {
         int(item_id): tuple(int(value) for value in sid_values)
         for item_id, sid_values in zip(bundle.item_ids, assigned_codes.tolist())
@@ -264,6 +263,51 @@ def main() -> None:
         float(collision_stats["bucket_p95"]),
         int(collision_stats["bucket_max"]),
     )
+    logger.info(
+        (
+            "RQ-KMeans final stats with unknown SID: item_count=%d unique=%d collisions=%d "
+            "collision_ratio=%.4f bucket_mean=%.2f bucket_median=%.2f bucket_p95=%.2f bucket_max=%d "
+            "missing_embedding_items=%d unknown_sid=%s"
+        ),
+        int(final_stats["item_count"]),
+        int(final_stats["unique_sid_count"]),
+        int(final_stats["collision_count"]),
+        float(final_stats["collision_ratio"]),
+        float(final_stats["bucket_mean"]),
+        float(final_stats["bucket_median"]),
+        float(final_stats["bucket_p95"]),
+        int(final_stats["bucket_max"]),
+        int(missing_item_count),
+        list(int(value) for value in unknown_sid),
+    )
+    for usage in fit_result.level_usage:
+        logger.info(
+            (
+                "RQ-KMeans fitted codebook usage: level=%d used=%d total=%d usage_ratio=%.4f "
+                "elapsed=%.2fs"
+            ),
+            int(usage["level"]),
+            int(usage["used_codes"]),
+            int(usage["total_codes"]),
+            float(usage["usage_ratio"]),
+            float(usage["elapsed_sec"]),
+        )
+    for usage in codebook_usage:
+        logger.info(
+            "RQ-KMeans assigned SID usage: level=%d used=%d total=%d usage_ratio=%.4f",
+            int(usage["level"]),
+            int(usage["used_codes"]),
+            int(usage["total_codes"] or 0),
+            float(usage["usage_ratio"] or 0.0),
+        )
+    for usage in final_usage:
+        logger.info(
+            "RQ-KMeans final SID usage: level=%d used=%d total=%d usage_ratio=%.4f",
+            int(usage["level"]),
+            int(usage["used_codes"]),
+            int(usage["total_codes"] or 0),
+            float(usage["usage_ratio"] or 0.0),
+        )
 
     _save_codebooks(output_path, fit_result.codebooks, extra_arrays=fit_result.transform_arrays)
     item_sid_path.parent.mkdir(parents=True, exist_ok=True)
@@ -282,7 +326,7 @@ def main() -> None:
         "level_usage": fit_result.level_usage,
         "preprocessing": fit_result.preprocessing_metadata,
         "initial_collision_stats": initial_collision_stats,
-        "collision_reassign": collision_reassign_stats,
+        "large_bucket_reassign": large_bucket_reassign_stats,
         "collision_stats": collision_stats,
         "embedding_stats": bundle.metadata,
     }
@@ -294,8 +338,7 @@ def main() -> None:
         "unknown_sid": [int(value) for value in unknown_sid],
         "missing_embedding_item_count": int(missing_item_count),
         "initial_quantization": initial_collision_stats,
-        "collision_reassign_enabled": bool(collision_reassign_enabled),
-        "collision_reassign": collision_reassign_stats,
+        "large_bucket_reassign": large_bucket_reassign_stats,
         "quantization": collision_stats,
         "codebook_usage": codebook_usage,
         "rqkmeans_preprocessing": fit_result.preprocessing_metadata,

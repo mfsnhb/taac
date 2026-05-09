@@ -6,7 +6,7 @@ import torch
 import torch.nn.functional as F
 
 from src.generative.decoder import SidDecoder
-from src.generative.item_embedding_store import ItemEmbeddingStore
+from src.generative.item_tower import ItemFeatureLookup, embed_item_ids_with_tower
 
 
 def _pad_token_sequences(
@@ -118,6 +118,50 @@ def _decode_with_sid_beam(
             if append_items(decode_cached(sid_tuple, include_fallback=include_fallback, use_prefix=use_prefix)):
                 return merged
     return merged
+
+
+def _decode_scored_items_with_sid_beam(
+    *,
+    decoder: SidDecoder,
+    scored_sid_tuple_beam: list[tuple[tuple[int, ...], float]],
+    top_k: int,
+    decode_cache: dict[tuple[tuple[int, ...], bool, bool], list[int]] | None = None,
+) -> tuple[list[int], list[float]]:
+    merged: list[int] = []
+    scores: list[float] = []
+    seen: set[int] = set()
+
+    def append_items(items: list[int], sid_score: float) -> bool:
+        for item_id in items:
+            if item_id in seen:
+                continue
+            seen.add(item_id)
+            merged.append(int(item_id))
+            scores.append(float(sid_score))
+            if len(merged) >= top_k:
+                return True
+        return False
+
+    def decode_cached(sid_tuple: tuple[int, ...], *, include_fallback: bool, use_prefix: bool) -> list[int]:
+        cache_key = (sid_tuple, bool(include_fallback), bool(use_prefix))
+        if decode_cache is not None and cache_key in decode_cache:
+            return decode_cache[cache_key]
+        items = decoder.decode(
+            sid_values=sid_tuple,
+            top_k=top_k,
+            include_fallback=bool(include_fallback),
+            use_prefix=bool(use_prefix),
+        )
+        if decode_cache is not None:
+            decode_cache[cache_key] = items
+        return items
+
+    for include_fallback, use_prefix in ((False, False), (False, True), (True, True)):
+        for sid_tuple, sid_score in scored_sid_tuple_beam:
+            items = decode_cached(sid_tuple, include_fallback=include_fallback, use_prefix=use_prefix)
+            if append_items(items, sid_score=float(sid_score)):
+                return merged, scores
+    return merged, scores
 
 
 def _prepare_encoder_decoder_prefixes(
@@ -315,7 +359,7 @@ def predict_topk_items_encoder_decoder(
     return predictions, sid_tuple_beams
 
 
-def _beam_sid_tuples_dense_event(
+def _beam_scored_sid_tuples_gst(
     *,
     model: torch.nn.Module,
     query_hidden: torch.Tensor,
@@ -323,7 +367,7 @@ def _beam_sid_tuples_dense_event(
     memory_hidden_states: tuple[torch.Tensor, ...],
     memory_mask: torch.Tensor,
     beam_size: int,
-) -> list[list[tuple[int, ...]]]:
+) -> list[list[tuple[tuple[int, ...], float]]]:
     batch_size = int(query_hidden.shape[0])
     beam_size = max(1, int(beam_size))
     beam_width = max(beam_size, beam_size * beam_size)
@@ -382,21 +426,46 @@ def _beam_sid_tuples_dense_event(
             new_beams.append(sample_candidates[:beam_width] if sample_candidates else [])
         beams = new_beams
 
-    output: list[list[tuple[int, ...]]] = []
+    output: list[list[tuple[tuple[int, ...], float]]] = []
     for sample_beams in beams:
-        sample_output = [tuple(int(value) for value in sid_values) for sid_values, _ in sample_beams]
+        sample_output = [
+            (tuple(int(value) for value in sid_values), float(score)) for sid_values, score in sample_beams
+        ]
         if not sample_output:
-            sample_output = [tuple(0 for _ in range(int(model.num_sid_levels)))]
+            sample_output = [(tuple(0 for _ in range(int(model.num_sid_levels))), 0.0)]
         output.append(sample_output)
     return output
+
+
+def _beam_sid_tuples_gst(
+    *,
+    model: torch.nn.Module,
+    query_hidden: torch.Tensor,
+    query_base_hidden: torch.Tensor,
+    memory_hidden_states: tuple[torch.Tensor, ...],
+    memory_mask: torch.Tensor,
+    beam_size: int,
+) -> list[list[tuple[int, ...]]]:
+    scored_beams = _beam_scored_sid_tuples_gst(
+        model=model,
+        query_hidden=query_hidden,
+        query_base_hidden=query_base_hidden,
+        memory_hidden_states=memory_hidden_states,
+        memory_mask=memory_mask,
+        beam_size=beam_size,
+    )
+    return [[sid_tuple for sid_tuple, _ in sample_beam] for sample_beam in scored_beams]
 
 
 def _rerank_candidate_batches_with_queries(
     *,
     query_embeddings: torch.Tensor,
     candidate_item_id_batches: list[list[int]],
-    item_embedding_store: ItemEmbeddingStore,
+    model: torch.nn.Module,
+    item_feature_lookup: ItemFeatureLookup,
     top_k: int,
+    candidate_prior_score_batches: list[list[float]] | None = None,
+    dense_score_weight: float = 1.0,
 ) -> list[list[int]]:
     max_candidate_count = max((len(candidate_item_ids) for candidate_item_ids in candidate_item_id_batches), default=0)
     if max_candidate_count <= 0:
@@ -407,17 +476,33 @@ def _rerank_candidate_batches_with_queries(
         dtype=torch.long,
     )
     candidate_mask = torch.zeros_like(candidate_tensor, dtype=torch.bool)
+    prior_scores = torch.zeros_like(candidate_tensor, dtype=query_embeddings.dtype)
     for row_idx, candidate_item_ids in enumerate(candidate_item_id_batches):
         if not candidate_item_ids:
             continue
         row_candidates = torch.tensor([int(item_id) for item_id in candidate_item_ids], dtype=torch.long)
         candidate_tensor[row_idx, : int(row_candidates.numel())] = row_candidates
         candidate_mask[row_idx, : int(row_candidates.numel())] = True
+        if candidate_prior_score_batches is not None:
+            row_scores = candidate_prior_score_batches[row_idx][: int(row_candidates.numel())]
+            prior_scores[row_idx, : len(row_scores)] = torch.tensor(row_scores, dtype=query_embeddings.dtype)
 
-    candidate_embeddings = item_embedding_store.lookup(candidate_tensor).to(device=query_embeddings.device, dtype=query_embeddings.dtype)
+    if getattr(model, "item_tower", None) is None:
+        raise RuntimeError("GST rerank requires a trainable item_tower.")
+    candidate_embeddings = embed_item_ids_with_tower(
+        model=model,
+        item_feature_lookup=item_feature_lookup,
+        item_ids=candidate_tensor.to(device=query_embeddings.device),
+        tower="retrieval",
+    ).to(dtype=query_embeddings.dtype)
     valid_mask = candidate_mask.to(device=query_embeddings.device) & (candidate_embeddings.abs().sum(dim=-1) > 0)
     candidate_embeddings = F.normalize(candidate_embeddings, p=2.0, dim=-1, eps=1e-12)
     scores = torch.bmm(candidate_embeddings, query_embeddings.unsqueeze(-1)).squeeze(-1)
+    if candidate_prior_score_batches is not None:
+        prior_scores = prior_scores.to(device=query_embeddings.device)
+        scores = prior_scores + float(dense_score_weight) * scores
+        rank_tiebreak = torch.arange(max_candidate_count, device=scores.device, dtype=scores.dtype)
+        scores = scores - rank_tiebreak.unsqueeze(0) * 1e-6
     scores = scores.masked_fill(~valid_mask, torch.finfo(scores.dtype).min)
     rerank_k = min(int(top_k), int(max_candidate_count))
     top_indices = torch.topk(scores, k=rerank_k, dim=-1).indices.detach().cpu()
@@ -453,19 +538,51 @@ def _filter_interacted_items(candidate_item_ids: list[int], interacted_items: se
     return [int(item_id) for item_id in candidate_item_ids if int(item_id) not in interacted_items]
 
 
+def _filter_interacted_scored_items(
+    candidate_item_ids: list[int],
+    candidate_scores: list[float],
+    interacted_items: set[int],
+) -> tuple[list[int], list[float]]:
+    if not interacted_items:
+        return candidate_item_ids, candidate_scores
+    filtered_items: list[int] = []
+    filtered_scores: list[float] = []
+    for item_id, score in zip(candidate_item_ids, candidate_scores):
+        if int(item_id) in interacted_items:
+            continue
+        filtered_items.append(int(item_id))
+        filtered_scores.append(float(score))
+    return filtered_items, filtered_scores
+
+
 @torch.no_grad()
-def predict_topk_items_dense_event(
+def predict_topk_items_gst(
     *,
     model: torch.nn.Module,
     batch: dict[str, torch.Tensor],
     decoder: SidDecoder,
-    item_embedding_store: ItemEmbeddingStore,
+    item_feature_lookup: ItemFeatureLookup,
     top_k: int = 10,
     beam_size: int = 1,
+    rerank: bool = True,
+    rerank_mode: str = "dense",
+    hybrid_dense_weight: float = 1.0,
 ) -> tuple[list[list[int]], list[list[tuple[int, ...]]]]:
     model.eval()
+    resolved_rerank_mode = str(rerank_mode).strip().lower()
+    if not rerank:
+        resolved_rerank_mode = "none"
+    if resolved_rerank_mode not in {"none", "dense", "hybrid"}:
+        raise ValueError(f"Unsupported gst rerank mode: {rerank_mode!r}.")
     device = batch["event_item_ids"].device
-    event_item_embeddings = item_embedding_store.lookup(batch["event_item_ids"]).to(device)
+    if getattr(model, "item_tower", None) is None:
+        raise RuntimeError("GST inference requires a trainable item_tower.")
+    event_item_embeddings = embed_item_ids_with_tower(
+        model=model,
+        item_feature_lookup=item_feature_lookup,
+        item_ids=batch["event_item_ids"],
+        tower="retrieval",
+    )
     encoded_states = model.encode_events(
         event_item_embeddings=event_item_embeddings,
         event_action_ids=batch["event_action_ids"],
@@ -477,10 +594,10 @@ def predict_topk_items_dense_event(
         user_array=batch.get("user_array"),
         user_array_mask=batch.get("user_array_mask"),
     )
-    final_hidden = model.gather_last_valid_hidden(encoded_states.hidden_states, batch["event_mask"])
-    final_base_hidden = model.gather_last_valid_base_hidden(encoded_states.layer_hidden_states, batch["event_mask"])
-    final_queries = model.gather_last_valid_query(encoded_states.query_embeddings, batch["event_mask"])
-    sid_tuple_beams = _beam_sid_tuples_dense_event(
+    final_hidden = encoded_states.non_sequence_hidden_states[:, -1, :]
+    final_base_hidden = encoded_states.non_sequence_layer_hidden_states[0][:, -1, :]
+    final_queries = encoded_states.non_sequence_query_embeddings[:, -1, :]
+    scored_sid_tuple_beams = _beam_scored_sid_tuples_gst(
         model=model,
         query_hidden=final_hidden,
         query_base_hidden=final_base_hidden,
@@ -488,14 +605,16 @@ def predict_topk_items_dense_event(
         memory_mask=batch["event_mask"],
         beam_size=max(1, int(beam_size)),
     )
+    sid_tuple_beams = [[sid_tuple for sid_tuple, _ in sample_beam] for sample_beam in scored_sid_tuple_beams]
 
     candidate_budget = max(int(top_k) * 10, 200)
     candidate_item_id_batches: list[list[int]] = []
+    candidate_sid_score_batches: list[list[float]] = []
     decode_cache: dict[tuple[tuple[int, ...], bool, bool], list[int]] = {}
-    for row_idx, sid_tuple_beam in enumerate(sid_tuple_beams):
-        candidate_item_ids = _decode_with_sid_beam(
+    for row_idx, scored_sid_tuple_beam in enumerate(scored_sid_tuple_beams):
+        candidate_item_ids, candidate_sid_scores = _decode_scored_items_with_sid_beam(
             decoder=decoder,
-            sid_tuple_beam=sid_tuple_beam,
+            scored_sid_tuple_beam=scored_sid_tuple_beam,
             top_k=candidate_budget,
             decode_cache=decode_cache,
         )
@@ -503,13 +622,26 @@ def predict_topk_items_dense_event(
             event_item_ids=batch["event_item_ids"][row_idx],
             event_mask=batch["event_mask"][row_idx],
         )
-        candidate_item_id_batches.append(_filter_interacted_items(candidate_item_ids, interacted_items))
+        filtered_items, filtered_scores = _filter_interacted_scored_items(
+            candidate_item_ids,
+            candidate_sid_scores,
+            interacted_items,
+        )
+        candidate_item_id_batches.append(filtered_items)
+        candidate_sid_score_batches.append(filtered_scores)
+
+    if resolved_rerank_mode == "none":
+        predictions = [candidate_item_ids[: int(top_k)] for candidate_item_ids in candidate_item_id_batches]
+        return predictions, sid_tuple_beams
 
     reranked_batches = _rerank_candidate_batches_with_queries(
         query_embeddings=final_queries,
         candidate_item_id_batches=candidate_item_id_batches,
-        item_embedding_store=item_embedding_store,
+        model=model,
+        item_feature_lookup=item_feature_lookup,
         top_k=int(top_k),
+        candidate_prior_score_batches=candidate_sid_score_batches if resolved_rerank_mode == "hybrid" else None,
+        dense_score_weight=float(hybrid_dense_weight),
     )
     predictions: list[list[int]] = []
     for candidate_item_ids, reranked_items in zip(candidate_item_id_batches, reranked_batches):

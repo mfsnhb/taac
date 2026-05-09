@@ -1,6 +1,6 @@
 device: cuda
 architecture: encoder_decoder
-max_behavior_len: 101
+max_len: 101
 hidden_size: 512
 num_layers: 6
 num_heads: 8

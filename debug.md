@@ -23,7 +23,7 @@ SASRec范式，LLM时代的序列推荐baseline
 
 ### RQ-VAE(RQ-KMeans)
 
-- codebook训练的forward问题，KMeans只起到一个初始化的作用，不是每次forward都要KMeans初始化，也不是用kMeans代替梯度传播训练
+- codebook训练的forward问题，KMeans只起到一个初始化的作用，不是每次forward都要KMeans初始化，也不是用kMeans代替梯度传播训练（注，现在用的是RQ-KMeans构建。因为RQ-KMeans训练更稳定，不需要Encoder，Decoder以及梯度传递过程，RQ-VAE的梯度不稳定难训练，很难扩大codebook每一层的size；还有RQ-KMeans本身输入的是embedding，而不是靠自己Encoder，这样的话，如果Embedding是提前训好的高质量embedding，而不是通过Encoder再编码一次，效果也会比RQ-VAE好；RQ-KMeans也更容易进行重分配，因为codebook中的embedding来自输入，而不是RQ-VAE的encoder后的embedding。RQ-VAE也有好处，可能学到更好的非线性离散表征）
 - STE，利用恒等变化近似从codebook中找离残差向量最近的那个向量，也就是loss对encoder之后的向量的梯度等于对decoder之前的码本中的向量的梯度
 - 训练过程没有把曝光和点击分开，把这两种行为都计入loss了，这样会导致训练与测评目标不一致。只计入click的item的loss，曝光但未点击的作为负向loss。同时考虑到item是sid表示，loss是对每个sid计算ce后累加
 - 输入序列是 [user token, [sid1, sid2, sid3,action type], [sid1, sid2, sid3, action type], ...,[sid1, sid2, sid3, action type]]，每个sid都是一个token，每个行为之间显式加入一个[SEP]token，然后自回归输出sid
@@ -31,6 +31,7 @@ SASRec范式，LLM时代的序列推荐baseline
 - 构建codebook的embedding仅来自于多模态embedding（存疑，要不还是加上item的feature（已加上，一是为了学习更好的特征，因为OnePiece明确说了多模态覆盖不够；二是一定程度上解决数据集中没有多模态embedding物品的冷启动问题））；将多模态embedding输入RQ-VAE构建得到sid后，直接把sid作为token输入到sequence model中去，然后这个sid会经过sequence model本身的tokenizer得到它的另一种token_id，然后经过sequence model自己的embedding变成新的embedding，而不是走codebook中的embedding。
 - 测试时会碰到无sid的item，冷启动问题，这个时候就设置一个统一的sid，代表未见过的item（注意，sid本身能解决冷启动的问题，但关键是要有这个item的多模态embedding）
 - 试了试RQ-KMeans，codebook三级，每级大小8192（学习OneRec），再加上每隔几次迭代就balance一下，冲突率降低了很多。
+- 试了试直接用原始多模态embedding进行codebook的构建。一是不全，会出现有item没有分配到sid，然后统一分配到unknown sid的情况，导致后面训练与解码困难；二是冲突率比较高，达到了40%左右。如果用item tower经过InfoNCE训出来的item embedding，由于这个训练过程是next click item，因此学到的embedding是带有协同过滤信号的序列语义的embedding，更好构建SID codebook；同时还能弥补多模态embedding缺失的问题
 
 ## 工程
 
@@ -52,8 +53,13 @@ maxlen截断seq时，按照行为序列截断
 - 从sid回退物品id时候，使用beam-search。搜索过程保持合法性检测。同时还可以做前缀缓存。
 - loss计算方式是sequence-level的，也就是一个完整序列做输入，向前shift一步做label，然后计算loss，再mask掉不计入loss的action和非click item
 - codebook的构建存在大问题，语义重叠度太高了，unique encode只占非常小一部分。embedding各向异性强，局部近邻。需要重点关注。可用长尾分布解释一下。
-  
   - 已经试过加熵辅助loss，效果不行
-  - 直接用多模态embeddding进行codebook构建，不经过encoder，decoder也不太行。单一多模态embedding不一定好，可以融合多种多模态embedding
-  - 每隔一段epoch之后，进行重分配，平衡codebook
+  - 直接用多模态embeddding进行codebook构建，不经过encoder，decoder也不太行。单一多模态embedding不一定好，可以融合多种多模态embedding以及一些item静态信息（一定程度解决部分item没有多模态embedding的问题）。融合的方式是用重建损失训练，最大程度保留主多模态信息，融合部分item feature
+  - codebook训练完后，对含item多的sid bucket进行重分配
 - 测试目标在candidate里面的很少，可能不需要加candidate的约束？还是说这个candidate只是针对竞赛的，本地按这样构建的测试集并不适用？
+- 为啥把sid作为token，但embedding不用codebook中现有的embedding，而是让模型自己学一个embedding？
+  - 我们把 codebook 当作离散语义 ID 的生成器和召回索引，而不是直接复用 centroid embedding；
+  - 因为 centroid 是静态 item embedding 空间的聚类原型，而生成式推荐模型需要在序列条件下学习适配任务的 token 表示。
+  - 自学习 token embedding 给模型更大的自由度，可以把 SID 的离散符号映射到模型的 hidden space 中，并通过 next-item/SID prediction 和 InfoNCE 目标端到端优化；
+  - codebook 负责降低 item 输出空间和提供可解码的 SID，模型 embedding 负责学习上下文相关的预测语义
+- beam_search 

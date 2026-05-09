@@ -6,12 +6,10 @@ import logging
 from pathlib import Path
 from typing import Any, Iterable
 
-import numpy as np
 import pyarrow.dataset as ds
 import torch
 from torch.utils.data import IterableDataset, get_worker_info
 
-from src.generative.item_embedding_store import ItemEmbeddingStore
 from src.utils.parsing import safe_int
 
 
@@ -48,11 +46,14 @@ def _extract_feature_values(value: Any) -> list[int]:
 
 
 @dataclass(frozen=True, slots=True)
-class DenseEventTargetLogQ:
+class GSTTargetLogQ:
     item_logq: torch.Tensor
     min_logq: float
     supervised_position_count: int
     unique_item_count: int
+    sampling_item_ids: torch.Tensor
+    sampling_probs: torch.Tensor
+    sampling_power: float
 
 
 @dataclass(slots=True)
@@ -126,22 +127,22 @@ class SidTokenLayout:
         return self.sid_token_ranges[level]
 
 
-def resolve_behavior_and_token_lengths(
+def resolve_sequence_and_token_lengths(
     token_layout: SidTokenLayout,
     *,
-    max_behavior_len: int | None = None,
+    max_len: int | None = None,
     max_seq_len: int | None = None,
 ) -> tuple[int, int]:
     event_token_width = int(token_layout.num_sid_levels) + 2
     min_token_len = 1 + event_token_width
 
-    if max_behavior_len is not None:
-        resolved_behavior_len = max(1, int(max_behavior_len))
-        resolved_token_len = 1 + resolved_behavior_len * event_token_width
-        return resolved_behavior_len, resolved_token_len
+    if max_len is not None:
+        resolved_len = max(1, int(max_len))
+        resolved_token_len = 1 + resolved_len * event_token_width
+        return resolved_len, resolved_token_len
 
     if max_seq_len is None:
-        raise ValueError("Either max_behavior_len or max_seq_len must be provided.")
+        raise ValueError("Either max_len or max_seq_len must be provided.")
 
     resolved_token_len = int(max_seq_len)
     if resolved_token_len < min_token_len:
@@ -149,8 +150,8 @@ def resolve_behavior_and_token_lengths(
             f"max_seq_len must be >= {min_token_len} for {token_layout.num_sid_levels} SID levels, "
             f"got {resolved_token_len}."
         )
-    resolved_behavior_len = max(1, (resolved_token_len - 1) // event_token_width)
-    return resolved_behavior_len, resolved_token_len
+    resolved_len = max(1, (resolved_token_len - 1) // event_token_width)
+    return resolved_len, resolved_token_len
 
 
 class UserFeatureStore:
@@ -307,19 +308,14 @@ def filter_events_with_sid(
     return output
 
 
-def _dense_event_next_click_targets(
+def _gst_next_item_targets(
     events: list[tuple[int, tuple[int, ...], int, int]],
-    click_action: int,
-) -> list[tuple[int, tuple[int, ...]] | None]:
-    next_click_target: tuple[int, tuple[int, ...]] | None = None
-    next_click_by_position: list[tuple[int, tuple[int, ...]] | None] = [None] * (len(events) + 1)
-    for event_idx in range(len(events) - 1, -1, -1):
-        next_click_by_position[event_idx + 1] = next_click_target
-        item_id, sid_tuple, action_type, _ = events[event_idx]
-        if int(action_type) == int(click_action):
-            next_click_target = (int(item_id), sid_tuple)
-    next_click_by_position[0] = next_click_target
-    return next_click_by_position
+) -> list[tuple[int, tuple[int, ...], int] | None]:
+    targets: list[tuple[int, tuple[int, ...], int] | None] = [None] * len(events)
+    for event_idx in range(len(events) - 1):
+        item_id, sid_tuple, action_type, _ = events[event_idx + 1]
+        targets[event_idx] = (int(item_id), sid_tuple, int(action_type))
+    return targets
 
 
 def _time_gap_bucket_id(
@@ -342,16 +338,16 @@ def _time_gap_bucket_id(
     return min(int(bucket_count) - 1, max(1, int(bucket)))
 
 
-def _build_dense_event_input_tensors(
+def _build_gst_input_tensors(
     *,
     user_id: int,
     history_events: list[tuple[int, tuple[int, ...], int, int | None]],
     user_feature_store: UserFeatureStore,
-    max_behavior_len: int,
+    max_len: int,
     time_gap_bucket_count: int,
 ) -> dict[str, torch.Tensor]:
-    history_events = history_events[-max_behavior_len:]
-    sequence_len = int(max_behavior_len) + 1
+    history_events = history_events[-max_len:]
+    sequence_len = int(max_len)
 
     event_item_ids = torch.zeros(sequence_len, dtype=torch.long)
     event_action_ids = torch.zeros(sequence_len, dtype=torch.long)
@@ -359,10 +355,8 @@ def _build_dense_event_input_tensors(
     token_type_ids = torch.zeros(sequence_len, dtype=torch.long)
     event_mask = torch.zeros(sequence_len, dtype=torch.bool)
 
-    event_mask[0] = True
-    token_type_ids[0] = 0
     previous_timestamp: int | None = None
-    for event_idx, (item_id, _, action_type, timestamp) in enumerate(history_events, start=1):
+    for event_idx, (item_id, _, action_type, timestamp) in enumerate(history_events):
         event_item_ids[event_idx] = int(item_id)
         event_action_ids[event_idx] = int(action_type)
         event_time_gap_ids[event_idx] = int(
@@ -372,7 +366,6 @@ def _build_dense_event_input_tensors(
                 bucket_count=int(time_gap_bucket_count),
             )
         )
-        token_type_ids[event_idx] = 1
         event_mask[event_idx] = True
         previous_timestamp = None if timestamp is None else int(timestamp)
 
@@ -390,65 +383,76 @@ def _build_dense_event_input_tensors(
     }
 
 
-def _build_dense_event_training_sample(
+def _build_gst_training_sample(
     *,
     user_id: int,
     events: list[tuple[int, tuple[int, ...], int, int]],
     user_feature_store: UserFeatureStore,
-    max_behavior_len: int,
-    click_action: int,
+    max_len: int,
     time_gap_bucket_count: int,
+    click_action: int,
+    exposure_negative_loss_weight: float,
 ) -> dict[str, torch.Tensor] | None:
-    if not events:
+    if len(events) < 2:
         return None
-    events = events[-max_behavior_len:]
-    base = _build_dense_event_input_tensors(
+    events = events[-max_len:]
+    if len(events) < 2:
+        return None
+    base = _build_gst_input_tensors(
         user_id=int(user_id),
         history_events=events,
         user_feature_store=user_feature_store,
-        max_behavior_len=int(max_behavior_len),
+        max_len=int(max_len),
         time_gap_bucket_count=int(time_gap_bucket_count),
     )
-    sequence_len = int(max_behavior_len) + 1
+    sequence_len = int(max_len)
     sid_level_count = len(events[0][1])
     target_item_ids = torch.zeros(sequence_len, dtype=torch.long)
     target_sid_values = torch.zeros((sequence_len, sid_level_count), dtype=torch.long)
+    target_loss_weights = torch.zeros(sequence_len, dtype=torch.float32)
     loss_mask = torch.zeros(sequence_len, dtype=torch.bool)
 
-    next_click_by_position = _dense_event_next_click_targets(events=events, click_action=int(click_action))
+    next_item_by_position = _gst_next_item_targets(events=events)
 
-    for position_idx, target in enumerate(next_click_by_position):
+    for position_idx, target in enumerate(next_item_by_position):
+        if position_idx >= sequence_len:
+            break
         if target is None:
             continue
-        target_item_id, target_sid = target
+        target_item_id, target_sid, target_action = target
         target_item_ids[position_idx] = int(target_item_id)
         target_sid_values[position_idx] = torch.tensor(tuple(int(value) for value in target_sid), dtype=torch.long)
+        target_loss_weights[position_idx] = 1.0 if int(target_action) == int(click_action) else float(exposure_negative_loss_weight)
         loss_mask[position_idx] = True
 
     if not bool(loss_mask.any()):
         return None
     base["target_item_ids"] = target_item_ids
     base["target_sid_values"] = target_sid_values
+    base["target_loss_weights"] = target_loss_weights
     base["loss_mask"] = loss_mask
     return base
 
 
-def _build_dense_event_eval_sample(
+def _build_gst_eval_sample(
     *,
     user_id: int,
     history_events: list[tuple[int, tuple[int, ...], int, int | None]],
     target_item_id: int,
     user_feature_store: UserFeatureStore,
-    max_behavior_len: int,
+    max_len: int,
     time_gap_bucket_count: int,
 ) -> dict[str, torch.Tensor] | None:
     if not history_events:
         return None
-    base = _build_dense_event_input_tensors(
+    history_events = history_events[-max_len:]
+    if not history_events:
+        return None
+    base = _build_gst_input_tensors(
         user_id=int(user_id),
         history_events=history_events,
         user_feature_store=user_feature_store,
-        max_behavior_len=int(max_behavior_len),
+        max_len=int(max_len),
         time_gap_bucket_count=int(time_gap_bucket_count),
     )
     base["target_item_id"] = torch.tensor(int(target_item_id), dtype=torch.long)
@@ -512,7 +516,7 @@ def _build_encoder_token_tensors(
     history_action_types: torch.Tensor,
     history_sid_values: torch.Tensor,
     token_layout: SidTokenLayout,
-    max_behavior_len: int,
+    max_len: int,
     token_seq_len: int,
     sid_token_offsets: torch.Tensor,
     sid_value_max: torch.Tensor,
@@ -520,13 +524,13 @@ def _build_encoder_token_tensors(
     event_count = min(int(history_action_types.numel()), int(history_sid_values.shape[0]))
     if event_count <= 0:
         return None
-    if max_behavior_len < 1:
-        raise ValueError(f"max_behavior_len must be >= 1, got {max_behavior_len}")
+    if max_len < 1:
+        raise ValueError(f"max_len must be >= 1, got {max_len}")
     if token_seq_len < 2:
         raise ValueError(f"token_seq_len must be >= 2, got {token_seq_len}")
-    if event_count > int(max_behavior_len):
-        history_action_types = history_action_types[-int(max_behavior_len) :]
-        history_sid_values = history_sid_values[-int(max_behavior_len) :]
+    if event_count > int(max_len):
+        history_action_types = history_action_types[-int(max_len) :]
+        history_sid_values = history_sid_values[-int(max_len) :]
         event_count = int(history_action_types.numel())
 
     action_tokens = history_action_types.clamp(min=0, max=int(token_layout.action_vocab_size - 1))
@@ -543,7 +547,7 @@ def _build_encoder_token_tensors(
     if total_token_count > token_seq_len:
         raise ValueError(
             f"Tokenized history length {total_token_count} exceeds token_seq_len={token_seq_len}. "
-            "Check max_behavior_len/token_seq_len alignment."
+            "Check max_len/token_seq_len alignment."
         )
 
     token_tensor = torch.zeros(token_seq_len, dtype=torch.long)
@@ -592,6 +596,64 @@ def _stack_tensor_samples(samples: list[dict[str, torch.Tensor]]) -> dict[str, t
     return output
 
 
+def _lookup_item_logq(item_ids: torch.Tensor, item_logq: torch.Tensor, min_logq: float) -> torch.Tensor:
+    bounded_item_ids = item_ids.clamp(min=0)
+    output = torch.full(bounded_item_ids.shape, float(min_logq), dtype=torch.float32)
+    in_range = bounded_item_ids < int(item_logq.shape[0])
+    if bool(in_range.any()):
+        output[in_range] = item_logq.index_select(0, bounded_item_ids[in_range].to(dtype=torch.long))
+    return output
+
+
+def _sample_batch_shared_negatives(
+    *,
+    batch: dict[str, torch.Tensor],
+    negative_count: int,
+    fallback_item_pool: torch.Tensor,
+    sampling_item_ids: torch.Tensor | None,
+    sampling_probs: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    if int(negative_count) <= 0:
+        return torch.empty((0,), dtype=torch.long), None
+    if sampling_item_ids is None or sampling_probs is None:
+        if int(fallback_item_pool.numel()) == 0:
+            raise ValueError("Cannot sample InfoNCE negatives from an empty item pool.")
+        indices = torch.randint(0, int(fallback_item_pool.numel()), (int(negative_count),), dtype=torch.long)
+        return fallback_item_pool.index_select(0, indices).to(dtype=torch.long), None
+
+    seen_item_ids = batch["event_item_ids"][batch["event_mask"]]
+    seen_item_ids = torch.unique(seen_item_ids[seen_item_ids > 0])
+    allowed_mask = torch.ones_like(sampling_item_ids, dtype=torch.bool)
+    if int(seen_item_ids.numel()) > 0:
+        allowed_mask = ~torch.isin(sampling_item_ids, seen_item_ids)
+    if not bool(allowed_mask.any()):
+        raise ValueError("Cannot sample InfoNCE negatives after excluding all batch history items.")
+    allowed_item_ids = sampling_item_ids[allowed_mask]
+    allowed_probs = sampling_probs[allowed_mask].to(dtype=torch.float32)
+    allowed_probs = allowed_probs / allowed_probs.sum()
+    indices = torch.multinomial(allowed_probs, num_samples=int(negative_count), replacement=True)
+    negative_item_ids = allowed_item_ids.index_select(0, indices).to(dtype=torch.long)
+    negative_logq = allowed_probs.index_select(0, indices).log().to(dtype=torch.float32)
+    return negative_item_ids, negative_logq
+
+
+def _add_infonce_negative_pool(
+    *,
+    batch: dict[str, torch.Tensor],
+    negative_item_ids: torch.Tensor,
+    negative_logq: torch.Tensor | None,
+    item_logq: torch.Tensor | None,
+    min_logq: float | None,
+) -> dict[str, torch.Tensor]:
+    if int(negative_item_ids.numel()) == 0:
+        return batch
+    batch["infonce_negative_item_ids"] = negative_item_ids
+    if negative_logq is not None:
+        batch["negative_logq"] = negative_logq
+    elif item_logq is not None and min_logq is not None:
+        batch["negative_logq"] = _lookup_item_logq(negative_item_ids, item_logq, float(min_logq))
+    return batch
+
 
 class SidTensorLookup:
     def __init__(self, item_to_sid: dict[int, tuple[int, ...]]) -> None:
@@ -623,33 +685,42 @@ class SidTensorLookup:
         )
 
 
-def _build_dense_event_target_logq_tensor(item_counts: dict[int, int]) -> DenseEventTargetLogQ:
+def _build_next_item_logq_tensor(item_counts: dict[int, int], sampling_power: float = 0.75) -> GSTTargetLogQ:
     if not item_counts:
-        raise ValueError("Cannot build DenseEvent target logq from empty item counts.")
-    max_item_id = max(max(item_counts), 0)
-    total_count = sum(int(count) for count in item_counts.values())
-    min_logq = min(float(np.log(float(count) / float(total_count))) for count in item_counts.values())
+        raise ValueError("Cannot build GST target logq from empty item counts.")
+    filtered_counts = {int(item_id): int(count) for item_id, count in item_counts.items() if int(item_id) >= 0 and int(count) > 0}
+    if not filtered_counts:
+        raise ValueError("Cannot build GST target logq from empty positive item counts.")
+    max_item_id = max(max(filtered_counts), 0)
+    power = float(sampling_power)
+    sampling_item_ids = torch.tensor(sorted(item_id for item_id in filtered_counts if item_id > 0), dtype=torch.long)
+    if int(sampling_item_ids.numel()) == 0:
+        raise ValueError("Cannot build GST target sampling distribution without positive item ids.")
+    count_tensor = torch.tensor([filtered_counts[int(item_id)] for item_id in sampling_item_ids.tolist()], dtype=torch.float64)
+    weight_tensor = count_tensor.pow(power)
+    sampling_probs = (weight_tensor / weight_tensor.sum()).to(dtype=torch.float32).contiguous()
+    log_probs = sampling_probs.to(dtype=torch.float64).log().to(dtype=torch.float32)
+    min_logq = float(log_probs.min().item())
     item_logq = torch.full((int(max_item_id) + 1,), float(min_logq), dtype=torch.float32)
-    for item_id, count in item_counts.items():
-        if int(item_id) < 0:
-            continue
-        item_logq[int(item_id)] = float(np.log(float(count) / float(total_count)))
-    return DenseEventTargetLogQ(
+    item_logq[sampling_item_ids] = log_probs
+    return GSTTargetLogQ(
         item_logq=item_logq.contiguous(),
         min_logq=float(min_logq),
-        supervised_position_count=int(total_count),
-        unique_item_count=int(len(item_counts)),
+        supervised_position_count=int(sum(filtered_counts.values())),
+        unique_item_count=int(len(filtered_counts)),
+        sampling_item_ids=sampling_item_ids.contiguous(),
+        sampling_probs=sampling_probs,
+        sampling_power=float(power),
     )
 
 
-def build_dense_event_target_logq(
+def build_next_item_target_logq(
     *,
     seq_path: str | Path,
-    item_to_sid: dict[int, tuple[int, ...]],
-    max_behavior_len: int,
-    click_action: int = 1,
+    max_len: int,
     scanner_batch_size: int = 2048,
-) -> DenseEventTargetLogQ:
+    sampling_power: float = 0.75,
+) -> GSTTargetLogQ:
     dataset = ds.dataset(str(seq_path), format="parquet")
     scanner = dataset.scanner(columns=["seq"], batch_size=int(scanner_batch_size))
     item_counts: dict[int, int] = {}
@@ -658,143 +729,85 @@ def build_dense_event_target_logq(
             seq = row.get("seq")
             if not seq:
                 continue
-            events = filter_events_with_sid(seq=seq, item_to_sid=item_to_sid)
-            if not events:
+            events = _raw_item_events(seq)[-int(max_len) :]
+            if len(events) < 2:
                 continue
-            events = events[-int(max_behavior_len) :]
-            for target in _dense_event_next_click_targets(events=events, click_action=int(click_action)):
-                if target is None:
-                    continue
-                item_id, _ = target
+            for item_id, _, _ in events[1:]:
                 item_counts[int(item_id)] = item_counts.get(int(item_id), 0) + 1
-    return _build_dense_event_target_logq_tensor(item_counts)
+    return _build_next_item_logq_tensor(item_counts, sampling_power=float(sampling_power))
 
 
-class DenseEventTrainDataset(IterableDataset[dict[str, torch.Tensor]]):
+
+class GSTTrainDataset(IterableDataset[dict[str, torch.Tensor]]):
     def __init__(
         self,
         seq_path: str,
         item_to_sid: dict[int, tuple[int, ...]],
         user_feature_store: UserFeatureStore,
-        item_embedding_store: ItemEmbeddingStore | None = None,
-        max_behavior_len: int = 100,
+        max_len: int = 100,
         batch_size: int = 2048,
         scanner_batch_size: int | None = None,
         click_action: int = 1,
+        exposure_negative_loss_weight: float = 0.2,
         time_gap_bucket_count: int = 64,
-        target_item_logq: torch.Tensor | None = None,
-        min_target_logq: float | None = None,
+        item_logq: torch.Tensor | None = None,
+        min_logq: float | None = None,
+        negative_sampling_item_ids: torch.Tensor | None = None,
+        negative_sampling_probs: torch.Tensor | None = None,
         infonce_num_negatives: int = 0,
-        infonce_num_random_negatives: int | None = None,
-        infonce_num_batch_hard_negatives: int = 0,
-        infonce_num_embedding_hard_negatives: int = 0,
     ) -> None:
         super().__init__()
         self.seq_path = str(seq_path)
         self.item_to_sid = item_to_sid
         self.user_feature_store = user_feature_store
-        self.max_behavior_len = max(1, int(max_behavior_len))
+        self.max_len = max(1, int(max_len))
         self.batch_size = int(batch_size)
         self.scanner_batch_size = int(scanner_batch_size or batch_size)
         self.click_action = int(click_action)
+        self.exposure_negative_loss_weight = float(exposure_negative_loss_weight)
         self.time_gap_bucket_count = max(2, int(time_gap_bucket_count))
-        self.item_embedding_store = item_embedding_store
         self.infonce_num_negatives = max(0, int(infonce_num_negatives))
-        if infonce_num_random_negatives is None:
-            self.infonce_num_random_negatives = max(0, self.infonce_num_negatives - int(infonce_num_batch_hard_negatives) - int(infonce_num_embedding_hard_negatives))
-        else:
-            self.infonce_num_random_negatives = max(0, int(infonce_num_random_negatives))
-        self.infonce_num_batch_hard_negatives = max(0, int(infonce_num_batch_hard_negatives))
-        self.infonce_num_embedding_hard_negatives = max(0, int(infonce_num_embedding_hard_negatives))
         self.negative_item_pool = torch.tensor(
             [int(item_id) for item_id in item_to_sid.keys() if int(item_id) > 0],
             dtype=torch.long,
         )
-        if (target_item_logq is None) != (min_target_logq is None):
-            raise ValueError("target_item_logq and min_target_logq must be provided together.")
-        self.target_item_logq = None
-        self.min_target_logq = None
-        if target_item_logq is not None:
-            self.target_item_logq = target_item_logq.detach().cpu().to(dtype=torch.float32).contiguous()
-            self.min_target_logq = float(min_target_logq)
+        self.negative_sampling_item_ids = None
+        self.negative_sampling_probs = None
+        if negative_sampling_item_ids is not None and negative_sampling_probs is not None:
+            self.negative_sampling_item_ids = negative_sampling_item_ids.detach().cpu().to(dtype=torch.long).contiguous()
+            self.negative_sampling_probs = negative_sampling_probs.detach().cpu().to(dtype=torch.float32).contiguous()
+            if int(self.negative_sampling_item_ids.numel()) != int(self.negative_sampling_probs.numel()):
+                raise ValueError("negative_sampling_item_ids and negative_sampling_probs must have the same length.")
+            if int(self.negative_sampling_item_ids.numel()) == 0:
+                raise ValueError("negative_sampling_item_ids must not be empty when provided.")
+        if (item_logq is None) != (min_logq is None):
+            raise ValueError("item_logq and min_logq must be provided together.")
+        self.item_logq = None
+        self.min_logq = None
+        if item_logq is not None:
+            self.item_logq = item_logq.detach().cpu().to(dtype=torch.float32).contiguous()
+            self.min_logq = float(min_logq)
 
-    def _add_target_logq(self, sample: dict[str, torch.Tensor]) -> None:
-        if self.target_item_logq is None:
+    def _add_positive_logq(self, sample: dict[str, torch.Tensor]) -> None:
+        if self.item_logq is None or self.min_logq is None:
             return
-        target_item_ids = sample["target_item_ids"].clamp(min=0)
-        target_logq = torch.full(target_item_ids.shape, float(self.min_target_logq), dtype=torch.float32)
-        in_range = target_item_ids < int(self.target_item_logq.shape[0])
-        if bool(in_range.any()):
-            target_logq[in_range] = self.target_item_logq.index_select(
-                0,
-                target_item_ids[in_range].to(dtype=torch.long),
-            )
-        sample["target_item_logq"] = target_logq
-
-    def _sample_ids_from_pool(self, pool: torch.Tensor, count: int) -> torch.Tensor:
-        count = int(count)
-        if count <= 0 or int(pool.numel()) == 0:
-            return torch.empty((0,), dtype=torch.long)
-        if int(pool.numel()) <= count:
-            return pool.to(dtype=torch.long)
-        indices = torch.randperm(int(pool.numel()), dtype=torch.long)[:count]
-        return pool.index_select(0, indices).to(dtype=torch.long)
-
-    def _sample_random_negative_ids(self, count: int) -> torch.Tensor:
-        count = int(count)
-        if count <= 0:
-            return torch.empty((0,), dtype=torch.long)
-        indices = torch.randint(0, int(self.negative_item_pool.numel()), (count,), dtype=torch.long)
-        return self.negative_item_pool.index_select(0, indices).to(dtype=torch.long)
-
-    def _sample_negative_item_ids(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
-        negative_count = int(self.infonce_num_negatives)
-        if negative_count <= 0:
-            return torch.empty((0,), dtype=torch.long)
-        if int(self.negative_item_pool.numel()) == 0:
-            raise ValueError("Cannot sample InfoNCE negatives from an empty item pool.")
-
-        loss_mask = batch["loss_mask"]
-        batch_target_ids = batch["target_item_ids"][loss_mask]
-        batch_target_ids = torch.unique(batch_target_ids[batch_target_ids > 0])
-        batch_hard_ids = self._sample_ids_from_pool(batch_target_ids, self.infonce_num_batch_hard_negatives)
-
-        embedding_hard_ids = torch.empty((0,), dtype=torch.long)
-        if self.item_embedding_store is not None and int(batch_target_ids.numel()) > 0:
-            embedding_hard_ids = self.item_embedding_store.nearest_item_ids(
-                batch_target_ids,
-                k=int(self.infonce_num_embedding_hard_negatives) * 4,
-            )
-            embedding_hard_ids = self._sample_ids_from_pool(
-                torch.unique(embedding_hard_ids[embedding_hard_ids > 0]),
-                self.infonce_num_embedding_hard_negatives,
-            )
-
-        random_ids = self._sample_random_negative_ids(self.infonce_num_random_negatives)
-        negative_ids = torch.cat([batch_hard_ids, embedding_hard_ids, random_ids], dim=0)
-        negative_ids = torch.unique(negative_ids[negative_ids > 0])
-        if int(negative_ids.numel()) < negative_count:
-            backfill_ids = self._sample_random_negative_ids(negative_count - int(negative_ids.numel()))
-            negative_ids = torch.unique(torch.cat([negative_ids, backfill_ids], dim=0))
-        if int(negative_ids.numel()) > negative_count:
-            negative_ids = self._sample_ids_from_pool(negative_ids, negative_count)
-        return negative_ids.to(dtype=torch.long)
+        sample["positive_logq"] = _lookup_item_logq(sample["target_item_ids"], self.item_logq, self.min_logq)
 
     def _add_batch_negative_pool(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        negative_item_ids = self._sample_negative_item_ids(batch)
-        if int(negative_item_ids.numel()) == 0:
-            return batch
-        batch["infonce_negative_item_ids"] = negative_item_ids
-        if self.target_item_logq is not None:
-            negative_logq = torch.full(negative_item_ids.shape, float(self.min_target_logq), dtype=torch.float32)
-            in_range = negative_item_ids < int(self.target_item_logq.shape[0])
-            if bool(in_range.any()):
-                negative_logq[in_range] = self.target_item_logq.index_select(
-                    0,
-                    negative_item_ids[in_range].to(dtype=torch.long),
-                )
-            batch["infonce_negative_logq"] = negative_logq
-        return batch
+        negative_item_ids, negative_logq = _sample_batch_shared_negatives(
+            batch=batch,
+            negative_count=self.infonce_num_negatives,
+            fallback_item_pool=self.negative_item_pool,
+            sampling_item_ids=self.negative_sampling_item_ids,
+            sampling_probs=self.negative_sampling_probs,
+        )
+        return _add_infonce_negative_pool(
+            batch=batch,
+            negative_item_ids=negative_item_ids,
+            negative_logq=negative_logq,
+            item_logq=self.item_logq,
+            min_logq=self.min_logq,
+        )
 
     def _iter_rows(self) -> Iterable[dict[str, torch.Tensor]]:
         dataset = ds.dataset(self.seq_path, format="parquet")
@@ -813,19 +826,193 @@ class DenseEventTrainDataset(IterableDataset[dict[str, torch.Tensor]]):
                 if user_id is None or not seq:
                     continue
                 events = filter_events_with_sid(seq=seq, item_to_sid=self.item_to_sid)
-                if not events:
+                if len(events) < 2:
                     continue
-                sample = _build_dense_event_training_sample(
+                sample = _build_gst_training_sample(
                     user_id=int(user_id),
                     events=events,
                     user_feature_store=self.user_feature_store,
-                    max_behavior_len=self.max_behavior_len,
-                    click_action=self.click_action,
+                    max_len=self.max_len,
                     time_gap_bucket_count=self.time_gap_bucket_count,
+                    click_action=self.click_action,
+                    exposure_negative_loss_weight=self.exposure_negative_loss_weight,
                 )
                 if sample is None:
                     continue
-                self._add_target_logq(sample)
+                self._add_positive_logq(sample)
+                sample_buffer.append(sample)
+                while len(sample_buffer) >= self.batch_size:
+                    yield self._add_batch_negative_pool(_stack_tensor_samples(sample_buffer[: self.batch_size]))
+                    sample_buffer = sample_buffer[self.batch_size :]
+
+        if sample_buffer:
+            yield self._add_batch_negative_pool(_stack_tensor_samples(sample_buffer))
+
+    def __iter__(self) -> Iterable[dict[str, torch.Tensor]]:
+        yield from self._iter_rows()
+
+
+def _raw_item_events(seq: list[Any]) -> list[tuple[int, int, int]]:
+    events: list[tuple[int, int, int]] = []
+    for event in seq:
+        normalized = _normalize_event(event)
+        if normalized is None:
+            continue
+        item_id, action_type, timestamp = normalized
+        if int(item_id) <= 0:
+            continue
+        events.append((int(item_id), int(action_type), int(timestamp)))
+    return events
+
+
+def _build_item_embedding_training_sample(
+    *,
+    user_id: int,
+    events: list[tuple[int, int, int]],
+    user_feature_store: UserFeatureStore,
+    max_len: int,
+    time_gap_bucket_count: int,
+    click_action: int,
+    exposure_negative_loss_weight: float,
+) -> dict[str, torch.Tensor] | None:
+    if len(events) < 2:
+        return None
+    events = events[-int(max_len) :]
+    if len(events) < 2:
+        return None
+    dense_history = [
+        (int(item_id), tuple(), int(action_type), int(timestamp))
+        for item_id, action_type, timestamp in events
+    ]
+    base = _build_gst_input_tensors(
+        user_id=int(user_id),
+        history_events=dense_history,
+        user_feature_store=user_feature_store,
+        max_len=int(max_len),
+        time_gap_bucket_count=int(time_gap_bucket_count),
+    )
+    sequence_len = int(max_len)
+    target_item_ids = torch.zeros(sequence_len, dtype=torch.long)
+    target_loss_weights = torch.zeros(sequence_len, dtype=torch.float32)
+    loss_mask = torch.zeros(sequence_len, dtype=torch.bool)
+    for position_idx in range(len(events) - 1):
+        target_item_id, target_action, _ = events[position_idx + 1]
+        target_item_ids[position_idx] = int(target_item_id)
+        target_loss_weights[position_idx] = 1.0 if int(target_action) == int(click_action) else float(exposure_negative_loss_weight)
+        loss_mask[position_idx] = True
+    if not bool(loss_mask.any()):
+        return None
+    base["target_item_ids"] = target_item_ids
+    base["target_loss_weights"] = target_loss_weights
+    base["loss_mask"] = loss_mask
+    return base
+
+
+
+class ItemEmbeddingTrainDataset(IterableDataset[dict[str, torch.Tensor]]):
+    def __init__(
+        self,
+        *,
+        seq_path: str | Path,
+        item_ids: list[int] | tuple[int, ...],
+        user_feature_store: UserFeatureStore,
+        max_len: int = 100,
+        batch_size: int = 2048,
+        scanner_batch_size: int | None = None,
+        click_action: int = 1,
+        exposure_negative_loss_weight: float = 0.2,
+        time_gap_bucket_count: int = 64,
+        item_logq: torch.Tensor | None = None,
+        min_logq: float | None = None,
+        negative_sampling_item_ids: torch.Tensor | None = None,
+        negative_sampling_probs: torch.Tensor | None = None,
+        num_negatives: int = 4096,
+    ) -> None:
+        super().__init__()
+        self.seq_path = str(seq_path)
+        self.user_feature_store = user_feature_store
+        self.max_len = max(1, int(max_len))
+        self.batch_size = max(1, int(batch_size))
+        self.scanner_batch_size = int(scanner_batch_size or batch_size)
+        self.click_action = int(click_action)
+        self.exposure_negative_loss_weight = float(exposure_negative_loss_weight)
+        self.time_gap_bucket_count = max(2, int(time_gap_bucket_count))
+        self.num_negatives = max(0, int(num_negatives))
+        self.negative_item_pool = torch.tensor(
+            sorted({int(item_id) for item_id in item_ids if int(item_id) > 0}),
+            dtype=torch.long,
+        )
+        if int(self.negative_item_pool.numel()) == 0:
+            raise ValueError("ItemEmbeddingTrainDataset requires a non-empty item_ids pool.")
+        self.negative_sampling_item_ids = None
+        self.negative_sampling_probs = None
+        if negative_sampling_item_ids is not None and negative_sampling_probs is not None:
+            self.negative_sampling_item_ids = negative_sampling_item_ids.detach().cpu().to(dtype=torch.long).contiguous()
+            self.negative_sampling_probs = negative_sampling_probs.detach().cpu().to(dtype=torch.float32).contiguous()
+            if int(self.negative_sampling_item_ids.numel()) != int(self.negative_sampling_probs.numel()):
+                raise ValueError("negative_sampling_item_ids and negative_sampling_probs must have the same length.")
+            if int(self.negative_sampling_item_ids.numel()) == 0:
+                raise ValueError("negative_sampling_item_ids must not be empty when provided.")
+        if (item_logq is None) != (min_logq is None):
+            raise ValueError("item_logq and min_logq must be provided together.")
+        self.item_logq = None
+        self.min_logq = None
+        if item_logq is not None:
+            self.item_logq = item_logq.detach().cpu().to(dtype=torch.float32).contiguous()
+            self.min_logq = float(min_logq)
+
+    def _add_positive_logq(self, sample: dict[str, torch.Tensor]) -> None:
+        if self.item_logq is None or self.min_logq is None:
+            return
+        sample["positive_logq"] = _lookup_item_logq(sample["target_item_ids"], self.item_logq, self.min_logq)
+
+    def _add_batch_negative_pool(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        negative_item_ids, negative_logq = _sample_batch_shared_negatives(
+            batch=batch,
+            negative_count=self.num_negatives,
+            fallback_item_pool=self.negative_item_pool,
+            sampling_item_ids=self.negative_sampling_item_ids,
+            sampling_probs=self.negative_sampling_probs,
+        )
+        return _add_infonce_negative_pool(
+            batch=batch,
+            negative_item_ids=negative_item_ids,
+            negative_logq=negative_logq,
+            item_logq=self.item_logq,
+            min_logq=self.min_logq,
+        )
+
+    def _iter_rows(self) -> Iterable[dict[str, torch.Tensor]]:
+        dataset = ds.dataset(self.seq_path, format="parquet")
+        scanner = dataset.scanner(columns=["user_id", "seq"], batch_size=self.scanner_batch_size)
+        worker = get_worker_info()
+        worker_id = 0 if worker is None else worker.id
+        num_workers = 1 if worker is None else worker.num_workers
+
+        sample_buffer: list[dict[str, torch.Tensor]] = []
+        for batch_idx, batch in enumerate(scanner.to_batches()):
+            if batch_idx % num_workers != worker_id:
+                continue
+            for row in batch.to_pylist():
+                user_id = _safe_int(row.get("user_id"))
+                seq = row.get("seq")
+                if user_id is None or not seq:
+                    continue
+                events = _raw_item_events(seq)
+                if len(events) < 2:
+                    continue
+                sample = _build_item_embedding_training_sample(
+                    user_id=int(user_id),
+                    events=events,
+                    user_feature_store=self.user_feature_store,
+                    max_len=self.max_len,
+                    time_gap_bucket_count=self.time_gap_bucket_count,
+                    click_action=self.click_action,
+                    exposure_negative_loss_weight=self.exposure_negative_loss_weight,
+                )
+                if sample is None:
+                    continue
+                self._add_positive_logq(sample)
                 sample_buffer.append(sample)
                 while len(sample_buffer) >= self.batch_size:
                     yield self._add_batch_negative_pool(_stack_tensor_samples(sample_buffer[: self.batch_size]))
@@ -847,7 +1034,7 @@ def _build_encoder_decoder_training_tensor_sample(
     target_sid_values: torch.Tensor,
     user_feature_store: UserFeatureStore,
     token_layout: SidTokenLayout,
-    max_behavior_len: int,
+    max_len: int,
     token_seq_len: int,
     sid_token_offsets: torch.Tensor,
     sid_value_max: torch.Tensor,
@@ -857,7 +1044,7 @@ def _build_encoder_decoder_training_tensor_sample(
         history_action_types=history_action_types,
         history_sid_values=history_sid_values,
         token_layout=token_layout,
-        max_behavior_len=int(max_behavior_len),
+        max_len=int(max_len),
         token_seq_len=int(token_seq_len),
         sid_token_offsets=sid_token_offsets,
         sid_value_max=sid_value_max,
@@ -899,7 +1086,7 @@ class EncoderDecoderEvalDataset(IterableDataset[dict[str, torch.Tensor]]):
         token_layout: SidTokenLayout,
         user_feature_store: UserFeatureStore,
         max_seq_len: int = 256,
-        max_behavior_len: int | None = None,
+        max_len: int | None = None,
         batch_size: int = 2048,
         scanner_batch_size: int | None = None,
         click_action: int = 1,
@@ -909,12 +1096,12 @@ class EncoderDecoderEvalDataset(IterableDataset[dict[str, torch.Tensor]]):
         self.item_to_sid = item_to_sid
         self.token_layout = token_layout
         self.user_feature_store = user_feature_store
-        resolved_behavior_len, resolved_token_len = resolve_behavior_and_token_lengths(
+        resolved_len, resolved_token_len = resolve_sequence_and_token_lengths(
             token_layout=token_layout,
-            max_behavior_len=max_behavior_len,
+            max_len=max_len,
             max_seq_len=max_seq_len,
         )
-        self.max_behavior_len = int(resolved_behavior_len)
+        self.max_len = int(resolved_len)
         self.token_seq_len = int(resolved_token_len)
         self.batch_size = int(batch_size)
         self.scanner_batch_size = int(scanner_batch_size or batch_size)
@@ -945,7 +1132,7 @@ class EncoderDecoderEvalDataset(IterableDataset[dict[str, torch.Tensor]]):
             history_action_types=history_action_tensor,
             history_sid_values=history_sid_tensor,
             token_layout=self.token_layout,
-            max_behavior_len=self.max_behavior_len,
+            max_len=self.max_len,
             token_seq_len=self.token_seq_len,
             sid_token_offsets=self.sid_token_offsets,
             sid_value_max=self.sid_value_max,
@@ -990,7 +1177,7 @@ class EncoderDecoderEvalDataset(IterableDataset[dict[str, torch.Tensor]]):
                 history_events = events[:target_idx]
                 sample = self._build_sample(
                     user_id=int(user_id),
-                    history_events=history_events[-self.max_behavior_len :],
+                    history_events=history_events[-self.max_len :],
                     target_item_id=int(events[target_idx][0]),
                 )
                 if sample is None:
@@ -1007,13 +1194,13 @@ class EncoderDecoderEvalDataset(IterableDataset[dict[str, torch.Tensor]]):
         yield from self._iter_rows()
 
 
-class DenseEventLastClickEvalDataset(IterableDataset[dict[str, torch.Tensor]]):
+class GSTLastClickEvalDataset(IterableDataset[dict[str, torch.Tensor]]):
     def __init__(
         self,
         seq_path: str,
         item_to_sid: dict[int, tuple[int, ...]],
         user_feature_store: UserFeatureStore,
-        max_behavior_len: int,
+        max_len: int,
         batch_size: int = 2048,
         scanner_batch_size: int | None = None,
         click_action: int = 1,
@@ -1023,7 +1210,7 @@ class DenseEventLastClickEvalDataset(IterableDataset[dict[str, torch.Tensor]]):
         self.seq_path = str(seq_path)
         self.item_to_sid = item_to_sid
         self.user_feature_store = user_feature_store
-        self.max_behavior_len = max(1, int(max_behavior_len))
+        self.max_len = max(1, int(max_len))
         self.batch_size = int(batch_size)
         self.scanner_batch_size = int(scanner_batch_size or batch_size)
         self.click_action = int(click_action)
@@ -1056,12 +1243,12 @@ class DenseEventLastClickEvalDataset(IterableDataset[dict[str, torch.Tensor]]):
                 target_idx = click_positions[-1]
                 target_item_id = int(events[target_idx][0])
                 history_events = events[:target_idx]
-                sample = _build_dense_event_eval_sample(
+                sample = _build_gst_eval_sample(
                     user_id=int(user_id),
                     history_events=history_events,
                     target_item_id=int(target_item_id),
                     user_feature_store=self.user_feature_store,
-                    max_behavior_len=self.max_behavior_len,
+                    max_len=self.max_len,
                     time_gap_bucket_count=self.time_gap_bucket_count,
                 )
                 if sample is None:
@@ -1087,7 +1274,7 @@ class EncoderDecoderTrainDataset(IterableDataset[dict[str, torch.Tensor]]):
         token_layout: SidTokenLayout,
         user_feature_store: UserFeatureStore,
         max_seq_len: int = 256,
-        max_behavior_len: int | None = None,
+        max_len: int | None = None,
         batch_size: int = 2048,
         scanner_batch_size: int | None = None,
         click_action: int = 1,
@@ -1097,12 +1284,12 @@ class EncoderDecoderTrainDataset(IterableDataset[dict[str, torch.Tensor]]):
         self.item_to_sid = item_to_sid
         self.token_layout = token_layout
         self.user_feature_store = user_feature_store
-        resolved_behavior_len, resolved_token_len = resolve_behavior_and_token_lengths(
+        resolved_len, resolved_token_len = resolve_sequence_and_token_lengths(
             token_layout=token_layout,
-            max_behavior_len=max_behavior_len,
+            max_len=max_len,
             max_seq_len=max_seq_len,
         )
-        self.max_behavior_len = int(resolved_behavior_len)
+        self.max_len = int(resolved_len)
         self.token_seq_len = int(resolved_token_len)
         self.batch_size = int(batch_size)
         self.scanner_batch_size = int(scanner_batch_size or batch_size)
@@ -1138,7 +1325,7 @@ class EncoderDecoderTrainDataset(IterableDataset[dict[str, torch.Tensor]]):
             target_sid_values=target_sid_values,
             user_feature_store=self.user_feature_store,
             token_layout=self.token_layout,
-            max_behavior_len=self.max_behavior_len,
+            max_len=self.max_len,
             token_seq_len=self.token_seq_len,
             sid_token_offsets=self.sid_token_offsets,
             sid_value_max=self.sid_value_max,
@@ -1176,7 +1363,7 @@ class EncoderDecoderTrainDataset(IterableDataset[dict[str, torch.Tensor]]):
                         continue
                     sample = self._build_sample(
                         user_id=int(user_id),
-                        history_events=history_events[-self.max_behavior_len :],
+                        history_events=history_events[-self.max_len :],
                         target_item_id=int(events[click_pos][0]),
                     )
                     if sample is None:
