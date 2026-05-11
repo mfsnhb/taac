@@ -19,8 +19,6 @@ from src.semantic_id.script_utils import (
     append_unknown_sid_items,
     build_item_sid_table,
     infer_sid_level_count,
-    resolve_rqkmeans_checkpoint_path,
-    resolve_rqkmeans_semantic_paths,
     summarize_level_usage,
     write_run_manifest,
 )
@@ -31,6 +29,13 @@ from src.utils.logging import setup_logging
 
 def _resolve_path(path: str | Path) -> Path:
     return Path(path).expanduser().resolve()
+
+
+def _resolve_project_path(project_root: Path, path: str | Path) -> Path:
+    value = Path(path).expanduser()
+    if value.is_absolute():
+        return value.resolve()
+    return (project_root / value).resolve()
 
 
 def _save_codebooks(
@@ -78,28 +83,20 @@ def main() -> None:
         "--config",
         default=Path(__file__).resolve().parents[1] / "configs" / "rqkmeans" / "rqkmeans_encoder_decoder.yaml",
     )
-    parser.add_argument("--output-path", default=None)
-    parser.add_argument("--item-sid-path", default=None)
-    parser.add_argument("--sid-to-items-path", default=None)
-    parser.add_argument("--report-path", default=None)
+    parser.add_argument("--output-path", default="outputs/checkpoints/rqkmeans_ckpt.npz")
+    parser.add_argument("--item-sid-path", default="data/processed/semantic_id/item_sid.parquet")
+    parser.add_argument("--sid-to-items-path", default="data/processed/semantic_id/sid_to_items.json")
+    parser.add_argument("--report-path", default="data/processed/semantic_id/semantic_id_report.json")
     args = parser.parse_args()
 
     setup_logging()
     logger = logging.getLogger(__name__)
     config_dict = load_yaml(args.config)
     project_root = _resolve_path(args.project_root)
-    output_path = resolve_rqkmeans_checkpoint_path(
-        project_root=project_root,
-        config_dict=config_dict,
-        explicit_path=args.output_path,
-    )
-    item_sid_path, sid_to_items_path, report_path = resolve_rqkmeans_semantic_paths(
-        project_root=project_root,
-        config_dict=config_dict,
-        item_sid_path=args.item_sid_path,
-        sid_to_items_path=args.sid_to_items_path,
-        report_path=args.report_path,
-    )
+    output_path = _resolve_project_path(project_root, args.output_path)
+    item_sid_path = _resolve_project_path(project_root, args.item_sid_path)
+    sid_to_items_path = _resolve_project_path(project_root, args.sid_to_items_path)
+    report_path = _resolve_project_path(project_root, args.report_path)
     config_path = _resolve_path(args.config)
     embedding_path = _resolve_path(args.embedding_path) if args.embedding_path else None
     mm_emb_path = _resolve_path(args.mm_emb_path) if args.mm_emb_path else None

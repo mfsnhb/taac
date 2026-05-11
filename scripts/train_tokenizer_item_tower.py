@@ -15,11 +15,11 @@ bootstrap()
 
 from src.generative.dataset import (  # noqa: E402
     ItemEmbeddingTrainDataset,
-    build_next_item_target_logq,
+    build_item_logq,
     identity_collate,
 )
 from src.generative.script_utils import (  # noqa: E402
-    build_generative_model,
+    build_trainable_item_tower,
     load_matching_state_dict_by_shape,
     load_target_logq_cache,
     resolve_item_feature_lookup_from_config,
@@ -27,6 +27,7 @@ from src.generative.script_utils import (  # noqa: E402
     resolve_user_feature_store_from_config,
     save_target_logq_cache,
 )
+from src.generative.tokenizer_pretrain import TokenizerItemTowerPretrainModel  # noqa: E402
 from src.generative.trainer import train_one_epoch_item_embeddings  # noqa: E402
 from src.utils.config import load_yaml  # noqa: E402
 from src.utils.io import dump_json  # noqa: E402
@@ -57,6 +58,8 @@ def main() -> None:
     parser.add_argument("--click-action", type=int, default=1)
     parser.add_argument("--log-every-steps", type=int, default=200)
     parser.add_argument("--num-workers", type=int, default=0)
+    parser.add_argument("--item-feature-cache-dir", default="data/processed/cache/item_features")
+    parser.add_argument("--item-feature-cache-dtype", default="float16")
     args = parser.parse_args()
 
     setup_logging()
@@ -76,6 +79,7 @@ def main() -> None:
     mm82_emb_arg_path = _resolve_path(args.mm82_emb_path) if args.mm82_emb_path else None
     output_path = _resolve_path(args.output_path)
     resume_checkpoint_path = _resolve_path(args.resume_checkpoint) if args.resume_checkpoint else None
+    item_feature_cache_dir = _resolve_path(args.item_feature_cache_dir) if args.item_feature_cache_dir else None
 
     batch_size = int(config.get("item_tower_pretrain_batch_size", config.get("batch_size", 512)))
     scanner_batch_size = int(args.scanner_batch_size) if args.scanner_batch_size is not None else batch_size
@@ -94,6 +98,9 @@ def main() -> None:
         mm82_emb_arg_path=mm82_emb_arg_path,
         item_ids=(),
         scanner_batch_size=scanner_batch_size,
+        cache_dir=item_feature_cache_dir,
+        cache_dtype=str(args.item_feature_cache_dtype),
+        logger=logger,
     )
     if item_feature_lookup is None:
         raise RuntimeError("Item tower pretraining requires item_feature_lookup.")
@@ -121,12 +128,13 @@ def main() -> None:
                 logger.info("Item pretrain LogQ cache rebuild required: path=%s reason=%s", logq_cache_path, exc)
         if target_logq is None:
             started_at = time.monotonic()
-            target_logq = build_next_item_target_logq(
+            logq_build = build_item_logq(
                 seq_path=seq_path,
                 max_len=max_len,
                 scanner_batch_size=scanner_batch_size,
                 sampling_power=sampling_power,
             )
+            target_logq = logq_build.target_logq
             if logq_cache_path is not None:
                 save_target_logq_cache(
                     logq_cache_path,
@@ -157,6 +165,7 @@ def main() -> None:
         scanner_batch_size=scanner_batch_size,
         click_action=int(args.click_action),
         time_gap_bucket_count=int(config.get("time_gap_bucket_count", 64)),
+        timestamp_bucket_count=int(config.get("timestamp_bucket_count", 8192)),
         item_logq=None if target_logq is None else target_logq.item_logq,
         min_logq=None if target_logq is None else target_logq.min_logq,
         negative_sampling_item_ids=None if target_logq is None else target_logq.sampling_item_ids,
@@ -173,18 +182,12 @@ def main() -> None:
         pin_memory=bool(device.type == "cuda"),
     )
 
-    model_max_seq_len = max_len + 1
-    pretrain_num_layers = max(1, int(config.get("item_tower_pretrain_num_layers", 1)))
-    model = build_generative_model(
-        architecture="decoder_only",
-        config={**config, "num_layers": pretrain_num_layers},
-        sid_vocab_sizes=[2, 2, 2],
-        action_vocab_size=int(config.get("action_vocab_size", 8)),
-        max_seq_len=model_max_seq_len,
-        user_feature_store=user_feature_store,
+    item_tower, _ = build_trainable_item_tower(
+        config=config,
         item_feature_lookup=item_feature_lookup,
         item_tower_role="tokenizer",
-    ).to(device)
+    )
+    model = TokenizerItemTowerPretrainModel(item_tower=item_tower).to(device)
     if resume_checkpoint_path is not None:
         load_matching_state_dict_by_shape(
             model=model,
@@ -253,9 +256,7 @@ def main() -> None:
             "batch_size": int(batch_size),
             "epochs": int(total_epochs),
             "max_len": int(max_len),
-            "model_max_seq_len": int(model_max_seq_len),
-            "pretrain_backbone": "decoder_only_causal_multi_position",
-            "pretrain_num_layers": int(pretrain_num_layers),
+            "pretrain_objective": "next_item_pair_infonce",
             "infonce_temperature": float(config.get("infonce_temperature", 0.02)),
             "infonce_num_negatives": int(config.get("infonce_num_negatives", 4096)),
             "sampling_power": float(config.get("sampling_power", 0.75)),

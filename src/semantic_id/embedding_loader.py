@@ -7,7 +7,7 @@ import time
 
 import torch
 
-from src.item_fusion.io import (
+from src.item_feature.io import (
     load_indexer_item_map,
     load_mm_embeddings_with_item_ids,
     load_precomputed_embedding_parquet,

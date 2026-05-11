@@ -13,13 +13,13 @@ from _bootstrap import bootstrap
 
 bootstrap()
 
-from src.generative.dataset import UserFeatureStore  # noqa: E402
 from src.generative.item_tower import embed_item_ids_with_tower  # noqa: E402
 from src.generative.script_utils import (  # noqa: E402
-    build_generative_model,
+    build_trainable_item_tower,
     load_matching_state_dict_by_shape,
     resolve_item_feature_lookup_from_config,
 )
+from src.generative.tokenizer_pretrain import TokenizerItemTowerPretrainModel  # noqa: E402
 from src.utils.config import load_yaml  # noqa: E402
 from src.utils.io import dump_json  # noqa: E402
 from src.utils.logging import setup_logging  # noqa: E402
@@ -54,10 +54,11 @@ def main() -> None:
     parser.add_argument("--mm81-emb-path")
     parser.add_argument("--mm82-emb-path")
     parser.add_argument("--output-path", required=True)
-    parser.add_argument("--tower", choices=["tokenizer", "retrieval"], default="tokenizer")
     parser.add_argument("--batch-size", type=int, default=32768)
     parser.add_argument("--scanner-batch-size", type=int)
     parser.add_argument("--device")
+    parser.add_argument("--item-feature-cache-dir", default="data/processed/cache/item_features")
+    parser.add_argument("--item-feature-cache-dtype", default="float16")
     args = parser.parse_args()
 
     setup_logging()
@@ -70,6 +71,7 @@ def main() -> None:
     mm81_emb_path = _resolve_path(args.mm81_emb_path) if args.mm81_emb_path else None
     mm82_emb_path = _resolve_path(args.mm82_emb_path) if args.mm82_emb_path else None
     output_path = _resolve_path(args.output_path)
+    item_feature_cache_dir = _resolve_path(args.item_feature_cache_dir) if args.item_feature_cache_dir else None
     metadata_path = output_path.with_suffix(".meta.json")
     manifest_path = output_path.with_suffix(".manifest.json")
 
@@ -88,26 +90,19 @@ def main() -> None:
         mm82_emb_arg_path=mm82_emb_path,
         item_ids=(),
         scanner_batch_size=scanner_batch_size,
+        cache_dir=item_feature_cache_dir,
+        cache_dtype=str(args.item_feature_cache_dtype),
+        logger=logger,
     )
     if item_feature_lookup is None:
         raise RuntimeError("Item tower export requires item_feature_lookup.")
 
-    user_feature_store = UserFeatureStore.empty(
-        sparse_feature_ids=tuple(str(value) for value in config.get("user_sparse_feature_ids", [])),
-        array_feature_ids=tuple(str(value) for value in config.get("user_array_feature_ids", [])),
-        array_max_len=int(config.get("user_array_max_len", 5)),
-    )
-    max_len = max(1, int(config.get("max_len", 100)))
-    model = build_generative_model(
-        architecture="decoder_only",
+    item_tower, item_embedding_dim = build_trainable_item_tower(
         config=config,
-        sid_vocab_sizes=[2, 2, 2],
-        action_vocab_size=int(config.get("action_vocab_size", 8)),
-        max_seq_len=max_len + 1,
-        user_feature_store=user_feature_store,
         item_feature_lookup=item_feature_lookup,
-        item_tower_role=str(args.tower),
-    ).to(device)
+        item_tower_role="tokenizer",
+    )
+    model = TokenizerItemTowerPretrainModel(item_tower=item_tower).to(device)
     load_matching_state_dict_by_shape(
         model=model,
         checkpoint_path=checkpoint_path,
@@ -131,7 +126,7 @@ def main() -> None:
                         model=model,
                         item_feature_lookup=item_feature_lookup,
                         item_ids=batch_item_ids,
-                        tower=str(args.tower),
+                        tower="tokenizer",
                     )
                 table = _embedding_table(item_ids[start:end], batch_embeddings)
                 if writer is None:
@@ -141,7 +136,7 @@ def main() -> None:
                 if written_count == int(end - start) or end == int(item_ids.numel()) or written_count % max(batch_size * 20, 1) == 0:
                     logger.info(
                         "Item tower export progress: tower=%s rows=%d/%d",
-                        args.tower,
+                        "tokenizer",
                         written_count,
                         int(item_ids.numel()),
                     )
@@ -157,20 +152,20 @@ def main() -> None:
         "item_feat_path": str(resolved_item_feat_path),
         "indexer_path": str(resolved_indexer_path),
         "item_count": int(written_count),
-        "embedding_dim": int(getattr(model, "item_embedding_dim", 0)),
+        "embedding_dim": int(item_embedding_dim),
         "item_feature_ids": list(item_feature_lookup.feature_ids),
         "tokenizer_item_feature_ids": list(config.get("tokenizer_item_feature_ids", [])),
         "retrieval_item_feature_ids": list(config.get("retrieval_item_feature_ids", [])),
         "mm81_dim": int(item_feature_lookup.mm81_dim),
         "mm82_dim": int(item_feature_lookup.mm82_dim),
-        "tower": str(args.tower),
+        "tower": "tokenizer",
         "source": "trained_tokenizer_item_tower",
     }
     dump_json(metadata_path, metadata)
     dump_json(manifest_path, metadata)
     logger.info(
         "Item tower embeddings exported: tower=%s output=%s rows=%d metadata=%s",
-        args.tower,
+        "tokenizer",
         output_path,
         written_count,
         metadata_path,

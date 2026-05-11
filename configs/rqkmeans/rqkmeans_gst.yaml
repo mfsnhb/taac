@@ -1,8 +1,7 @@
 device: cuda
 cluster_method: balanced_kmeans
-num_codebooks: 3
+num_codebooks: 2
 codebook_size:
-  - 8192
   - 8192
   - 8192
 max_iter: 25
@@ -14,14 +13,8 @@ balance_refine_iters: 5
 random_state: 42
 tol: 0.0001
 large_bucket_reassign_max_bucket_size: 1
-large_bucket_reassign_beam_width: 128
-large_bucket_reassign_batch_size: 128
+large_bucket_reassign_beam_width: 32
+large_bucket_reassign_batch_size: 2048
 large_bucket_reassign_fallback_collision_ratio: 0.2
 mm_emb_batch_size: 100000
 mm_scan_log_every: 10
-checkpoint_dir: outputs/checkpoints/rqkmeans_gst
-checkpoint_filename: rqkmeans_ckpt.npz
-semantic_id_dir: data/processed/semantic_id/rqkmeans_gst
-item_sid_filename: item_sid.parquet
-sid_to_items_filename: sid_to_items.json
-report_filename: semantic_id_report.json

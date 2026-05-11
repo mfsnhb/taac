@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import logging
-from dataclasses import asdict
 from pathlib import Path
 
 from _bootstrap import bootstrap
@@ -50,11 +49,9 @@ def main() -> None:
     setup_logging()
     logger = logging.getLogger(__name__)
     rows = load_json(predictions_path)
-    predictions = [[int(item_id) for item_id in row["predictions"]] for row in rows]
-    targets = [int(row["target_item_id"]) for row in rows]
     top_k_values = _parse_top_k_values(default_top_k=int(args.top_k), raw_values=args.top_k_values)
 
-    max_prediction_len = max((len(prediction) for prediction in predictions), default=0)
+    max_prediction_len = max((len(row["predictions"]) for row in rows), default=0)
     max_requested_k = max(top_k_values)
     if max_requested_k > max_prediction_len:
         raise ValueError(
@@ -62,38 +59,30 @@ def main() -> None:
             "Re-run inference with --top-k >= requested max K."
         )
 
+    predictions = [[int(item_id) for item_id in row["predictions"]] for row in rows]
+    targets = [int(row["target_item_id"]) for row in rows]
+    reports = {}
+    for top_k in top_k_values:
+        metric = evaluate_topk_predictions(predictions=predictions, targets=targets, k=top_k)
+        reports[f"k_{top_k}"] = {
+            "top_k": int(top_k),
+            "recall": float(metric.recall_at_10),
+            "ndcg": float(metric.ndcg_at_10),
+            "hit_rate": float(metric.hit_rate_at_10),
+            "sample_count": int(metric.sample_count),
+        }
     if len(top_k_values) == 1:
-        report = evaluate_topk_predictions(
-            predictions=predictions,
-            targets=targets,
-            k=top_k_values[0],
-        )
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        dump_json(output_path, asdict(report))
+        dump_json(output_path, reports[f"k_{top_k_values[0]}"])
         logger.info("Offline eval completed: predictions=%s output=%s top_k=%d", predictions_path, output_path, top_k_values[0])
         return
-
-    multi_reports: dict[str, dict[str, float | int]] = {}
-    for k in top_k_values:
-        report = evaluate_topk_predictions(
-            predictions=predictions,
-            targets=targets,
-            k=k,
-        )
-        multi_reports[f"k_{k}"] = {
-            "top_k": int(k),
-            "recall": float(report.recall_at_10),
-            "ndcg": float(report.ndcg_at_10),
-            "hit_rate": float(report.hit_rate_at_10),
-            "sample_count": int(report.sample_count),
-        }
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     dump_json(
         output_path,
         {
             "top_k_values": top_k_values,
-            "reports": multi_reports,
+            "reports": reports,
         },
     )
     logger.info("Offline eval completed: predictions=%s output=%s top_k_values=%s", predictions_path, output_path, top_k_values)

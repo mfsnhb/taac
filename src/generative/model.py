@@ -1,12 +1,12 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-from src.generative.dataset import SidTokenLayout
 from src.generative.item_tower import TrainableItemTower
 
 
@@ -58,239 +58,8 @@ def _build_user_token_embedding_from_tables(
     return user_token
 
 
-class EncoderDecoderSidModel(torch.nn.Module):
-    def __init__(
-        self,
-        *,
-        sid_vocab_sizes: list[int] | tuple[int, ...] | int = 257,
-        num_sid_levels: int = 2,
-        action_vocab_size: int = 8,
-        max_seq_len: int = 256,
-        hidden_size: int = 256,
-        num_layers: int = 4,
-        num_heads: int = 8,
-        ffn_hidden_size: int = 512,
-        dropout: float = 0.1,
-        user_hash_size: int = 200_003,
-        user_feature_hash_size: int = 50_003,
-        user_sparse_feature_count: int = 0,
-        user_array_feature_count: int = 0,
-        user_array_max_len: int = 5,
-        gradient_checkpointing: bool = False,
-    ) -> None:
-        super().__init__()
-        if isinstance(sid_vocab_sizes, int):
-            sid_vocab_sizes = [int(sid_vocab_sizes)] * int(num_sid_levels)
-        self.token_layout = SidTokenLayout(
-            sid_vocab_sizes=tuple(int(size) for size in sid_vocab_sizes),
-            action_vocab_size=int(action_vocab_size),
-        )
-        self.num_sid_levels = self.token_layout.num_sid_levels
-        self.max_seq_len = int(max_seq_len)
-        self.hidden_size = int(hidden_size)
-        self.gradient_checkpointing = bool(gradient_checkpointing)
-
-        self.user_hash_size = max(2, int(user_hash_size))
-        self.user_feature_hash_size = max(2, int(user_feature_hash_size))
-        self.user_sparse_feature_count = max(0, int(user_sparse_feature_count))
-        self.user_array_feature_count = max(0, int(user_array_feature_count))
-        self.user_array_max_len = max(1, int(user_array_max_len))
-
-        self.token_embedding = torch.nn.Embedding(
-            self.token_layout.total_vocab_size,
-            self.hidden_size,
-            padding_idx=self.token_layout.pad_token_id,
-        )
-        self.pos_embedding = torch.nn.Embedding(self.max_seq_len + self.num_sid_levels + 8, self.hidden_size)
-        self.dropout = torch.nn.Dropout(float(dropout))
-
-        self.user_id_embedding = torch.nn.Embedding(self.user_hash_size, self.hidden_size, padding_idx=0)
-        self.user_sparse_embeddings = torch.nn.ModuleList(
-            [
-                torch.nn.Embedding(self.user_feature_hash_size, self.hidden_size, padding_idx=0)
-                for _ in range(self.user_sparse_feature_count)
-            ]
-        )
-        self.user_array_embeddings = torch.nn.ModuleList(
-            [
-                torch.nn.Embedding(self.user_feature_hash_size, self.hidden_size, padding_idx=0)
-                for _ in range(self.user_array_feature_count)
-            ]
-        )
-
-        encoder_layer = torch.nn.TransformerEncoderLayer(
-            d_model=self.hidden_size,
-            nhead=int(num_heads),
-            dim_feedforward=int(ffn_hidden_size),
-            dropout=float(dropout),
-            activation="gelu",
-            batch_first=True,
-            norm_first=True,
-        )
-        decoder_layer = torch.nn.TransformerDecoderLayer(
-            d_model=self.hidden_size,
-            nhead=int(num_heads),
-            dim_feedforward=int(ffn_hidden_size),
-            dropout=float(dropout),
-            activation="gelu",
-            batch_first=True,
-            norm_first=True,
-        )
-        self.encoder = torch.nn.TransformerEncoder(encoder_layer, num_layers=int(num_layers))
-        self.decoder = torch.nn.TransformerDecoder(decoder_layer, num_layers=int(num_layers))
-        self.final_norm = torch.nn.LayerNorm(self.hidden_size)
-        self.output_head = torch.nn.Linear(self.hidden_size, self.token_layout.total_vocab_size)
-
-    @staticmethod
-    def _causal_mask(length: int, device: torch.device) -> torch.Tensor:
-        return torch.triu(torch.ones((length, length), device=device, dtype=torch.bool), diagonal=1)
-
-    def _hash_ids(self, values: torch.Tensor, bucket_size: int) -> torch.Tensor:
-        return _hash_positive_ids(values, int(bucket_size))
-
-    def _build_user_token_embedding(
-        self,
-        *,
-        user_id: torch.Tensor,
-        user_sparse: torch.Tensor | None = None,
-        user_array: torch.Tensor | None = None,
-        user_array_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        return _build_user_token_embedding_from_tables(
-            user_id_embedding=self.user_id_embedding,
-            user_sparse_embeddings=self.user_sparse_embeddings,
-            user_array_embeddings=self.user_array_embeddings,
-            user_hash_size=self.user_hash_size,
-            user_feature_hash_size=self.user_feature_hash_size,
-            user_id=user_id,
-            user_sparse=user_sparse,
-            user_array=user_array,
-            user_array_mask=user_array_mask,
-        )
-
-    def _embed_tokens(
-        self,
-        *,
-        input_tokens: torch.Tensor,
-        input_mask: torch.Tensor,
-        user_id: torch.Tensor,
-        user_sparse: torch.Tensor | None = None,
-        user_array: torch.Tensor | None = None,
-        user_array_mask: torch.Tensor | None = None,
-        inject_user_token: bool,
-    ) -> torch.Tensor:
-        batch_size, seq_len = input_tokens.shape
-        if seq_len <= 0:
-            raise ValueError("input_tokens must have sequence length > 0")
-        if seq_len > int(self.pos_embedding.num_embeddings):
-            raise ValueError(
-                f"Input length {seq_len} exceeds positional embedding capacity {self.pos_embedding.num_embeddings}"
-            )
-        positions = torch.arange(seq_len, device=input_tokens.device).unsqueeze(0).expand(batch_size, -1)
-        hidden = self.token_embedding(input_tokens) + self.pos_embedding(positions)
-        if inject_user_token:
-            hidden[:, 0, :] = hidden[:, 0, :] + self._build_user_token_embedding(
-                user_id=user_id,
-                user_sparse=user_sparse,
-                user_array=user_array,
-                user_array_mask=user_array_mask,
-            )
-        hidden = self.dropout(hidden)
-        return hidden * input_mask.unsqueeze(-1).to(hidden.dtype)
-
-    def forward(
-        self,
-        *,
-        encoder_input_tokens: torch.Tensor,
-        encoder_input_mask: torch.Tensor,
-        decoder_input_tokens: torch.Tensor,
-        decoder_input_mask: torch.Tensor,
-        user_id: torch.Tensor,
-        user_sparse: torch.Tensor | None = None,
-        user_array: torch.Tensor | None = None,
-        user_array_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        src = self._embed_tokens(
-            input_tokens=encoder_input_tokens,
-            input_mask=encoder_input_mask,
-            user_id=user_id,
-            user_sparse=user_sparse,
-            user_array=user_array,
-            user_array_mask=user_array_mask,
-            inject_user_token=True,
-        )
-        if self.gradient_checkpointing and self.training:
-            def encode(src_tensor: torch.Tensor) -> torch.Tensor:
-                return self.encoder(
-                    src_tensor,
-                    src_key_padding_mask=~encoder_input_mask,
-                )
-
-            memory = checkpoint(encode, src, use_reentrant=False)
-        else:
-            memory = self.encoder(
-                src,
-                src_key_padding_mask=~encoder_input_mask,
-            )
-        seq_len = int(decoder_input_tokens.shape[1])
-        tgt = self._embed_tokens(
-            input_tokens=decoder_input_tokens,
-            input_mask=decoder_input_mask,
-            user_id=user_id,
-            user_sparse=user_sparse,
-            user_array=user_array,
-            user_array_mask=user_array_mask,
-            inject_user_token=False,
-        )
-        if self.gradient_checkpointing and self.training:
-            def decode(tgt_tensor: torch.Tensor, memory_tensor: torch.Tensor) -> torch.Tensor:
-                return self.decoder(
-                    tgt=tgt_tensor,
-                    memory=memory_tensor,
-                    tgt_mask=self._causal_mask(seq_len, decoder_input_tokens.device),
-                    tgt_key_padding_mask=~decoder_input_mask,
-                    memory_key_padding_mask=~encoder_input_mask,
-                )
-
-            decoded = checkpoint(decode, tgt, memory, use_reentrant=False)
-        else:
-            decoded = self.decoder(
-                tgt=tgt,
-                memory=memory,
-                tgt_mask=self._causal_mask(seq_len, decoder_input_tokens.device),
-                tgt_key_padding_mask=~decoder_input_mask,
-                memory_key_padding_mask=~encoder_input_mask,
-            )
-        decoded = self.final_norm(decoded)
-        return self.output_head(decoded)
-
-    def predict_next_token(
-        self,
-        *,
-        encoder_input_tokens: torch.Tensor,
-        encoder_input_mask: torch.Tensor,
-        decoder_input_tokens: torch.Tensor,
-        decoder_input_mask: torch.Tensor,
-        user_id: torch.Tensor,
-        user_sparse: torch.Tensor | None = None,
-        user_array: torch.Tensor | None = None,
-        user_array_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        logits = self.forward(
-            encoder_input_tokens=encoder_input_tokens,
-            encoder_input_mask=encoder_input_mask,
-            decoder_input_tokens=decoder_input_tokens,
-            decoder_input_mask=decoder_input_mask,
-            user_id=user_id,
-            user_sparse=user_sparse,
-            user_array=user_array,
-            user_array_mask=user_array_mask,
-        )
-        return logits[:, -1, :]
-
-
 @dataclass(slots=True)
-class GSTEncodedStates:
+class EncodedStates:
     hidden_states: torch.Tensor
     layer_hidden_states: tuple[torch.Tensor, ...]
     query_embeddings: torch.Tensor
@@ -300,7 +69,7 @@ class GSTEncodedStates:
 
 
 @dataclass(slots=True)
-class GSTOutput:
+class ModelOutput:
     hidden_states: torch.Tensor
     layer_hidden_states: tuple[torch.Tensor, ...]
     query_embeddings: torch.Tensor
@@ -358,43 +127,21 @@ class HierarchicalSidAttentionHead(torch.nn.Module):
         num_backbone_layers: int,
     ) -> None:
         super().__init__()
+        del num_heads, dropout, num_backbone_layers
         self.sid_class_sizes = tuple(int(size) for size in sid_class_sizes)
         self.num_sid_levels = len(self.sid_class_sizes)
         self.hidden_size = int(hidden_size)
 
-        self.sid_prefix_embeddings = torch.nn.ModuleList(
-            torch.nn.Embedding(int(class_size), int(hidden_size) * 2)
-            for class_size in self.sid_class_sizes
+        self.sid_prefix_embedding = torch.nn.Embedding(max(self.sid_class_sizes), int(hidden_size) * 2)
+        self.sid_output_norms = torch.nn.ModuleList(
+            torch.nn.LayerNorm(int(hidden_size)) for _ in range(self.num_sid_levels)
         )
-        self.sid1_attention = ResidualCrossAttentionBlock(
-            hidden_size=int(hidden_size),
-            num_heads=int(num_heads),
-            dropout=float(dropout),
+        self.sid_output_projections = torch.nn.ModuleList(
+            torch.nn.Linear(int(hidden_size), int(class_size)) for class_size in self.sid_class_sizes
         )
-        self.sid1_output_norm = torch.nn.LayerNorm(int(hidden_size))
-        self.sid1_output_projection = torch.nn.Linear(int(hidden_size), int(self.sid_class_sizes[0]))
-
         self.sid_query_projections = torch.nn.ModuleList(
             torch.nn.Linear(int(hidden_size) * 3, int(hidden_size))
             for _ in range(max(0, self.num_sid_levels - 1))
-        )
-        self.sid_level_attention_blocks = torch.nn.ModuleList(
-            torch.nn.ModuleList(
-                ResidualCrossAttentionBlock(
-                    hidden_size=int(hidden_size),
-                    num_heads=int(num_heads),
-                    dropout=float(dropout),
-                )
-                for _ in range(max(1, int(num_backbone_layers)))
-            )
-            for _ in range(max(0, self.num_sid_levels - 1))
-        )
-        self.sid_level_output_norms = torch.nn.ModuleList(
-            torch.nn.LayerNorm(int(hidden_size)) for _ in range(max(0, self.num_sid_levels - 1))
-        )
-        self.sid_level_output_projections = torch.nn.ModuleList(
-            torch.nn.Linear(int(hidden_size), int(self.sid_class_sizes[level_idx + 1]))
-            for level_idx in range(max(0, self.num_sid_levels - 1))
         )
 
     def _build_prefix_embedding(
@@ -407,10 +154,8 @@ class HierarchicalSidAttentionHead(torch.nn.Module):
         for previous_level in range(int(level)):
             class_size = int(self.sid_class_sizes[previous_level])
             sid_values = sid_prefix_values[..., previous_level].clamp(min=0, max=class_size - 1)
-            current_embedding = self.sid_prefix_embeddings[previous_level](sid_values)
-            prefix_embedding = (
-                current_embedding if prefix_embedding is None else prefix_embedding + current_embedding
-            )
+            current_embedding = self.sid_prefix_embedding(sid_values)
+            prefix_embedding = current_embedding if prefix_embedding is None else prefix_embedding + current_embedding
         if prefix_embedding is None:
             raise ValueError(f"Prefix embedding requested for level={level} without any previous SID levels.")
         return prefix_embedding
@@ -439,46 +184,18 @@ class HierarchicalSidAttentionHead(torch.nn.Module):
         event_mask: torch.Tensor,
         target_sid_values: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
-        key_padding_mask = ~event_mask
-        attention_mask = torch.triu(
-            torch.ones(
-                (final_hidden_states.shape[1], final_hidden_states.shape[1]),
-                device=final_hidden_states.device,
-                dtype=torch.bool,
-            ),
-            diagonal=1,
-        )
+        del layer_hidden_states, event_mask
         logits: list[torch.Tensor] = []
-
-        sid1_hidden = self.sid1_attention(
-            final_hidden_states,
-            final_hidden_states,
-            key_padding_mask=key_padding_mask,
-            attention_mask=attention_mask,
-        )
-        sid1_hidden = self.sid1_output_norm(sid1_hidden)
-        logits.append(self.sid1_output_projection(sid1_hidden))
-
-        if self.num_sid_levels == 1:
-            return tuple(logits)
-
-        base_hidden_states = layer_hidden_states[0] if layer_hidden_states else final_hidden_states
+        sid1_hidden = self.sid_output_norms[0](final_hidden_states)
+        logits.append(self.sid_output_projections[0](sid1_hidden))
         for level in range(1, self.num_sid_levels):
             conditioned_query = self._build_conditioned_query(
-                base_hidden_states=base_hidden_states,
+                base_hidden_states=final_hidden_states,
                 sid_prefix_values=target_sid_values,
                 level=int(level),
             )
-            for block_idx, attention_block in enumerate(self.sid_level_attention_blocks[int(level) - 1]):
-                memory_states = layer_hidden_states[min(block_idx, len(layer_hidden_states) - 1)]
-                conditioned_query = attention_block(
-                    conditioned_query,
-                    memory_states,
-                    key_padding_mask=key_padding_mask,
-                    attention_mask=attention_mask,
-                )
-            conditioned_query = self.sid_level_output_norms[int(level) - 1](conditioned_query)
-            logits.append(self.sid_level_output_projections[int(level) - 1](conditioned_query))
+            conditioned_query = self.sid_output_norms[int(level)](conditioned_query)
+            logits.append(self.sid_output_projections[int(level)](conditioned_query))
         return tuple(logits)
 
     def predict_level_logits(
@@ -491,20 +208,15 @@ class HierarchicalSidAttentionHead(torch.nn.Module):
         level: int,
         sid_prefix_values: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        del memory_hidden_states, memory_mask
         if query_hidden.dim() == 2:
             query_hidden = query_hidden.unsqueeze(1)
         if query_base_hidden.dim() == 2:
             query_base_hidden = query_base_hidden.unsqueeze(1)
-        key_padding_mask = ~memory_mask
 
         if int(level) == 0:
-            sid1_hidden = self.sid1_attention(
-                query_hidden,
-                memory_hidden_states[-1],
-                key_padding_mask=key_padding_mask,
-            )
-            sid1_hidden = self.sid1_output_norm(sid1_hidden)
-            return self.sid1_output_projection(sid1_hidden).squeeze(1)
+            sid1_hidden = self.sid_output_norms[0](query_hidden)
+            return self.sid_output_projections[0](sid1_hidden).squeeze(1)
 
         if sid_prefix_values is None or sid_prefix_values.shape[-1] < int(level):
             raise ValueError(f"sid_prefix_values must contain at least {level} levels for level={level} prediction.")
@@ -514,15 +226,8 @@ class HierarchicalSidAttentionHead(torch.nn.Module):
             sid_prefix_values=sid_prefix_values,
             level=int(level),
         )
-        for block_idx, attention_block in enumerate(self.sid_level_attention_blocks[int(level) - 1]):
-            memory_states = memory_hidden_states[min(block_idx, len(memory_hidden_states) - 1)]
-            conditioned_query = attention_block(
-                conditioned_query,
-                memory_states,
-                key_padding_mask=key_padding_mask,
-            )
-        conditioned_query = self.sid_level_output_norms[int(level) - 1](conditioned_query)
-        return self.sid_level_output_projections[int(level) - 1](conditioned_query).squeeze(1)
+        conditioned_query = self.sid_output_norms[int(level)](conditioned_query)
+        return self.sid_output_projections[int(level)](conditioned_query).squeeze(1)
 
 
 class RMSNorm(torch.nn.Module):
@@ -535,6 +240,58 @@ class RMSNorm(torch.nn.Module):
         variance = hidden_states.to(dtype=torch.float32).pow(2).mean(dim=-1, keepdim=True)
         normalized = hidden_states * torch.rsqrt(variance.to(dtype=hidden_states.dtype) + self.eps)
         return normalized * self.weight.to(dtype=hidden_states.dtype)
+
+
+class FourierTimestampEncoding(torch.nn.Module):
+    def __init__(self, hidden_size: int, num_bands: int = 16) -> None:
+        super().__init__()
+        self.num_bands = max(1, int(num_bands))
+        self.projection = torch.nn.Linear(self.num_bands * 2, int(hidden_size))
+
+    def forward(self, timestamp_ids: torch.Tensor) -> torch.Tensor:
+        timestamp_values = timestamp_ids.to(dtype=torch.float32).unsqueeze(-1)
+        frequencies = torch.exp(
+            torch.linspace(
+                math.log(1.0),
+                math.log(8192.0),
+                self.num_bands,
+                device=timestamp_ids.device,
+                dtype=torch.float32,
+            )
+        )
+        angles = timestamp_values / frequencies
+        encoding = torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1)
+        return self.projection(encoding.to(dtype=self.projection.weight.dtype))
+
+
+class RotaryPositionEmbedding(torch.nn.Module):
+    def __init__(self, head_dim: int, max_seq_len: int) -> None:
+        super().__init__()
+        rotary_dim = max(2, int(head_dim) // 2 * 2)
+        rotary_dim = min(rotary_dim, int(head_dim) if int(head_dim) % 2 == 0 else int(head_dim) - 1)
+        self.rotary_dim = max(0, rotary_dim)
+        if self.rotary_dim == 0:
+            self.register_buffer("cos_cached", torch.empty((0, 0), dtype=torch.float32), persistent=False)
+            self.register_buffer("sin_cached", torch.empty((0, 0), dtype=torch.float32), persistent=False)
+            return
+        inv_freq = 1.0 / (10000 ** (torch.arange(0, self.rotary_dim, 2, dtype=torch.float32) / self.rotary_dim))
+        positions = torch.arange(max(1, int(max_seq_len)), dtype=torch.float32)
+        freqs = torch.einsum("i,j->ij", positions, inv_freq)
+        self.register_buffer("cos_cached", freqs.cos(), persistent=False)
+        self.register_buffer("sin_cached", freqs.sin(), persistent=False)
+
+    def forward(self, values: torch.Tensor) -> torch.Tensor:
+        if self.rotary_dim == 0:
+            return values
+        seq_len = int(values.shape[-2])
+        cos = self.cos_cached[:seq_len].to(device=values.device, dtype=values.dtype).unsqueeze(0).unsqueeze(0)
+        sin = self.sin_cached[:seq_len].to(device=values.device, dtype=values.dtype).unsqueeze(0).unsqueeze(0)
+        rotary = values[..., : self.rotary_dim]
+        tail = values[..., self.rotary_dim :]
+        even = rotary[..., 0::2]
+        odd = rotary[..., 1::2]
+        rotated = torch.stack((even * cos - odd * sin, even * sin + odd * cos), dim=-1).flatten(-2)
+        return torch.cat([rotated, tail], dim=-1)
 
 
 class GSTRelativeAttentionBias(torch.nn.Module):
@@ -595,6 +352,7 @@ class GSTTransductionBlock(torch.nn.Module):
         self.head_dim = self.hidden_size // self.num_heads
         self.input_norm = RMSNorm(self.hidden_size)
         self.uvqk_projection = torch.nn.Linear(self.hidden_size, self.hidden_size * 4)
+        self.rotary_embedding = RotaryPositionEmbedding(self.head_dim, int(max_position_bucket) + 1)
         self.relative_bias = GSTRelativeAttentionBias(
             num_heads=self.num_heads,
             max_position_bucket=int(max_position_bucket),
@@ -622,8 +380,8 @@ class GSTTransductionBlock(torch.nn.Module):
         u, v, q, k = self.uvqk_projection(normalized).chunk(4, dim=-1)
         u_heads = self._split_heads(u)
         v_heads = self._split_heads(v)
-        q_heads = self._split_heads(q)
-        k_heads = self._split_heads(k)
+        q_heads = self.rotary_embedding(self._split_heads(q))
+        k_heads = self.rotary_embedding(self._split_heads(k))
 
         logits = torch.matmul(q_heads, k_heads.transpose(-2, -1)) * (self.head_dim ** -0.5)
         logits = logits + self.relative_bias(
@@ -657,9 +415,10 @@ class GenerativeSequentialTransducer(torch.nn.Module):
         hidden_size: int = 256,
         num_layers: int = 4,
         num_heads: int = 8,
-        ffn_hidden_size: int = 512,
         dropout: float = 0.1,
         time_gap_bucket_count: int = 64,
+        timestamp_bucket_count: int = 8192,
+        timestamp_fourier_bands: int = 16,
         similarity_function: str = "cosine",
         user_hash_size: int = 200_003,
         user_feature_hash_size: int = 50_003,
@@ -678,6 +437,7 @@ class GenerativeSequentialTransducer(torch.nn.Module):
         self.item_tower = item_tower
         self.action_vocab_size = max(1, int(action_vocab_size))
         self.time_gap_bucket_count = max(2, int(time_gap_bucket_count))
+        self.timestamp_bucket_count = max(2, int(timestamp_bucket_count))
         self.similarity_function = str(similarity_function).strip().lower()
         self.gradient_checkpointing = bool(gradient_checkpointing)
 
@@ -693,6 +453,11 @@ class GenerativeSequentialTransducer(torch.nn.Module):
         )
         self.action_embedding = torch.nn.Embedding(self.action_vocab_size + 1, self.hidden_size, padding_idx=0)
         self.time_gap_embedding = torch.nn.Embedding(self.time_gap_bucket_count + 1, self.hidden_size, padding_idx=0)
+        self.timestamp_embedding = torch.nn.Embedding(self.timestamp_bucket_count + 1, self.hidden_size, padding_idx=0)
+        self.timestamp_fourier_encoding = FourierTimestampEncoding(
+            self.hidden_size,
+            num_bands=int(timestamp_fourier_bands),
+        )
         self.token_type_embedding = torch.nn.Embedding(2, self.hidden_size)
         self.pos_embedding = torch.nn.Embedding(self.max_seq_len, self.hidden_size)
         self.dropout = torch.nn.Dropout(float(dropout))
@@ -791,6 +556,7 @@ class GenerativeSequentialTransducer(torch.nn.Module):
         event_item_embeddings: torch.Tensor,
         event_action_ids: torch.Tensor,
         event_time_gap_ids: torch.Tensor,
+        event_timestamp_ids: torch.Tensor,
         token_type_ids: torch.Tensor | None = None,
         event_mask: torch.Tensor,
         user_id: torch.Tensor,
@@ -806,6 +572,8 @@ class GenerativeSequentialTransducer(torch.nn.Module):
             + self.item_projection(event_item_embeddings)
             + self.action_embedding(event_action_ids.clamp(min=0, max=self.action_vocab_size))
             + self.time_gap_embedding(event_time_gap_ids.clamp(min=0, max=self.time_gap_bucket_count))
+            + self.timestamp_embedding(event_timestamp_ids.clamp(min=0, max=self.timestamp_bucket_count))
+            + self.timestamp_fourier_encoding(event_timestamp_ids.clamp(min=0, max=self.timestamp_bucket_count))
         )
         user_token = self._build_user_token_embedding(
             user_id=user_id,
@@ -831,18 +599,20 @@ class GenerativeSequentialTransducer(torch.nn.Module):
         event_item_embeddings: torch.Tensor,
         event_action_ids: torch.Tensor,
         event_time_gap_ids: torch.Tensor,
+        event_timestamp_ids: torch.Tensor,
         token_type_ids: torch.Tensor,
         event_mask: torch.Tensor,
         user_id: torch.Tensor,
         user_sparse: torch.Tensor | None = None,
         user_array: torch.Tensor | None = None,
         user_array_mask: torch.Tensor | None = None,
-    ) -> GSTEncodedStates:
+    ) -> EncodedStates:
         event_seq_len = int(event_item_embeddings.shape[1])
         hidden, extended_event_mask = self._build_event_embeddings(
             event_item_embeddings=event_item_embeddings,
             event_action_ids=event_action_ids,
             event_time_gap_ids=event_time_gap_ids,
+            event_timestamp_ids=event_timestamp_ids,
             token_type_ids=token_type_ids,
             event_mask=event_mask,
             user_id=user_id,
@@ -886,7 +656,7 @@ class GenerativeSequentialTransducer(torch.nn.Module):
         non_sequence_hidden_states = full_final_hidden_states[:, event_seq_len:, :]
         query_embeddings = self._normalize_queries(final_hidden_states)
         non_sequence_query_embeddings = self._normalize_queries(non_sequence_hidden_states)
-        return GSTEncodedStates(
+        return EncodedStates(
             hidden_states=final_hidden_states,
             layer_hidden_states=tuple(layer_hidden_states),
             query_embeddings=query_embeddings,
@@ -905,6 +675,7 @@ class GenerativeSequentialTransducer(torch.nn.Module):
         self,
         item_ids: torch.Tensor,
         item_feature_ids: torch.Tensor | None = None,
+        item_context_feature_ids: torch.Tensor | None = None,
         item_mm81_embeddings: torch.Tensor | None = None,
         item_mm82_embeddings: torch.Tensor | None = None,
         tower: str = "retrieval",
@@ -916,6 +687,7 @@ class GenerativeSequentialTransducer(torch.nn.Module):
         return self.item_tower(
             item_ids=item_ids,
             item_feature_ids=item_feature_ids,
+            item_context_feature_ids=item_context_feature_ids,
             item_mm81_embeddings=item_mm81_embeddings,
             item_mm82_embeddings=item_mm82_embeddings,
             tower=tower,
@@ -927,6 +699,7 @@ class GenerativeSequentialTransducer(torch.nn.Module):
         event_item_embeddings: torch.Tensor,
         event_action_ids: torch.Tensor,
         event_time_gap_ids: torch.Tensor,
+        event_timestamp_ids: torch.Tensor,
         token_type_ids: torch.Tensor,
         event_mask: torch.Tensor,
         user_id: torch.Tensor,
@@ -934,11 +707,12 @@ class GenerativeSequentialTransducer(torch.nn.Module):
         user_sparse: torch.Tensor | None = None,
         user_array: torch.Tensor | None = None,
         user_array_mask: torch.Tensor | None = None,
-    ) -> GSTOutput:
+    ) -> ModelOutput:
         encoded_states = self.encode_events(
             event_item_embeddings=event_item_embeddings,
             event_action_ids=event_action_ids,
             event_time_gap_ids=event_time_gap_ids,
+            event_timestamp_ids=event_timestamp_ids,
             token_type_ids=token_type_ids,
             event_mask=event_mask,
             user_id=user_id,
@@ -953,7 +727,7 @@ class GenerativeSequentialTransducer(torch.nn.Module):
             target_sid_values=target_sid_values,
         )
         query_embeddings = encoded_states.query_embeddings
-        return GSTOutput(
+        return ModelOutput(
             hidden_states=encoded_states.hidden_states,
             layer_hidden_states=encoded_states.layer_hidden_states,
             query_embeddings=query_embeddings,

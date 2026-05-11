@@ -109,6 +109,102 @@ class DenseEmbeddingStore:
         return output_embeddings, output_has_embedding
 
 
+
+def _metadata_matches(payload: dict[str, Any], expected_metadata: dict[str, Any]) -> bool:
+    metadata = payload.get("metadata")
+    if not isinstance(metadata, dict):
+        return False
+    for key, expected_value in expected_metadata.items():
+        if metadata.get(key) != expected_value:
+            return False
+    return True
+
+
+def load_item_sparse_feature_store_cache(
+    cache_path: str | Path,
+    *,
+    expected_metadata: dict[str, Any],
+) -> ItemSparseFeatureStore | None:
+    path = Path(cache_path)
+    if not path.exists():
+        return None
+    payload = torch.load(path, map_location="cpu")
+    if not isinstance(payload, dict) or not _metadata_matches(payload, expected_metadata):
+        LOGGER.info("Item sparse feature cache stale: path=%s", path)
+        return None
+    feature_ids = tuple(str(value) for value in payload["feature_ids"])
+    store = ItemSparseFeatureStore(
+        item_ids=payload["item_ids"].detach().cpu().numpy().astype(np.int64, copy=False),
+        feature_ids=feature_ids,
+        feature_matrix=payload["feature_matrix"].detach().cpu().numpy().astype(np.int64, copy=False),
+        has_item_feat=payload["has_item_feat"].detach().cpu().numpy().astype(np.bool_, copy=False),
+        metadata=dict(payload.get("store_metadata", {})),
+    )
+    LOGGER.info("Item sparse feature cache hit: path=%s item_count=%d sparse_feature_count=%d", path, len(store.item_ids), len(store.feature_ids))
+    return store
+
+
+def save_item_sparse_feature_store_cache(
+    cache_path: str | Path,
+    store: ItemSparseFeatureStore,
+    *,
+    metadata: dict[str, Any],
+) -> None:
+    path = Path(cache_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "metadata": dict(metadata),
+        "store_metadata": dict(store.metadata),
+        "feature_ids": tuple(store.feature_ids),
+        "item_ids": torch.from_numpy(np.asarray(store.item_ids, dtype=np.int64)),
+        "feature_matrix": torch.from_numpy(np.asarray(store.feature_matrix, dtype=np.int32)),
+        "has_item_feat": torch.from_numpy(np.asarray(store.has_item_feat, dtype=np.bool_)),
+    }
+    torch.save(payload, path)
+    LOGGER.info("Item sparse feature cache saved: path=%s bytes=%d", path, path.stat().st_size)
+
+
+def load_dense_embedding_store_cache(
+    cache_path: str | Path,
+    *,
+    expected_metadata: dict[str, Any],
+) -> DenseEmbeddingStore | None:
+    path = Path(cache_path)
+    if not path.exists():
+        return None
+    payload = torch.load(path, map_location="cpu")
+    if not isinstance(payload, dict) or not _metadata_matches(payload, expected_metadata):
+        LOGGER.info("Dense embedding cache stale: path=%s", path)
+        return None
+    embeddings = payload["embeddings"].detach().cpu().to(dtype=torch.float32).numpy()
+    store = DenseEmbeddingStore(
+        item_ids=payload["item_ids"].detach().cpu().numpy().astype(np.int64, copy=False),
+        embeddings=embeddings,
+        metadata=dict(payload.get("store_metadata", {})),
+    )
+    LOGGER.info("Dense embedding cache hit: path=%s item_count=%d embedding_dim=%d", path, len(store.item_ids), store.embedding_dim)
+    return store
+
+
+def save_dense_embedding_store_cache(
+    cache_path: str | Path,
+    store: DenseEmbeddingStore,
+    *,
+    metadata: dict[str, Any],
+    dtype: str = "float16",
+) -> None:
+    path = Path(cache_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    embedding_dtype = torch.float16 if str(dtype).lower() == "float16" else torch.float32
+    payload = {
+        "metadata": dict(metadata),
+        "store_metadata": dict(store.metadata),
+        "item_ids": torch.from_numpy(np.asarray(store.item_ids, dtype=np.int64)),
+        "embeddings": torch.from_numpy(np.asarray(store.embeddings)).to(dtype=embedding_dtype),
+    }
+    torch.save(payload, path)
+    LOGGER.info("Dense embedding cache saved: path=%s bytes=%d dtype=%s", path, path.stat().st_size, str(dtype))
+
 def _safe_int(value: Any) -> int | None:
     return safe_int(value)
 
@@ -467,7 +563,7 @@ def load_item_sparse_feature_store(
     }
 
     LOGGER.info(
-        "Scanning item sparse features: path=%s feature_dim=%d batch_size=%d",
+        "Scanning item sparse features: path=%s sparse_feature_count=%d batch_size=%d",
         item_feat_path,
         len(feature_ids),
         int(batch_size),

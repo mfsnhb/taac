@@ -304,6 +304,7 @@ def _beam_candidate_rqkmeans_codes(
     batch_size: int,
     device: torch.device,
     logger: logging.Logger,
+    log_progress: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
     if int(beam_width) <= 0:
         raise ValueError(f"beam_width must be > 0, got {beam_width}")
@@ -374,7 +375,7 @@ def _beam_candidate_rqkmeans_codes(
         if actual_beam < int(beam_width):
             output_codes[start:end, actual_beam:] = output_codes[start:end, actual_beam - 1 : actual_beam]
             output_costs[start:end, actual_beam:] = output_costs[start:end, actual_beam - 1 : actual_beam]
-        if start == 0 or end == item_count or end % max(batch_size * 20, batch_size) == 0:
+        if log_progress and (start == 0 or end == item_count or end % max(batch_size * 20, batch_size) == 0):
             logger.info(
                 "RQ-KMeans collision candidate search: processed=%d/%d beam_width=%d elapsed=%.2fs",
                 int(end),
@@ -512,6 +513,7 @@ def reassign_large_bucket_rqkmeans_codes(
                 batch_size=int(batch_size),
                 device=torch_device,
                 logger=logger,
+                log_progress=False,
             )
             candidate_codes = np.repeat(updated_codes[batch_rows, None, :], int(suffix_codes.shape[1]), axis=1)
             candidate_codes[:, :, fixed_prefix_levels:] = suffix_codes
