@@ -1,0 +1,50 @@
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local environment files
+.env
+.env.*
+!.env.example
+
+# Data and generated artifacts
+data/
+outputs/
+checkpoints/
+runs/
+wandb/
+mlruns/
+
+# Model/data artifact formats
+*.ckpt
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.npy
+*.npz
+*.pkl
+*.pickle
+*.parquet
+*.feather
+*.arrow
+*.h5
+*.hdf5
+*.csv
+*.tsv
+
+# Logs and temporary files
+*.log
+*.tmp
+*.temp
+.DS_Store
