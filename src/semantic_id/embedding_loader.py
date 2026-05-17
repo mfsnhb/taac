@@ -19,7 +19,7 @@ LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
-class TokenizerEmbeddingBundle:
+class ItemEmbeddingBundle:
     item_ids: list[int]
     embeddings: torch.Tensor
     mm_embeddings: torch.Tensor | None
@@ -27,13 +27,13 @@ class TokenizerEmbeddingBundle:
     metadata: dict[str, float | int | str | bool]
 
 
-def load_tokenizer_embeddings(
+def load_item_embeddings(
     mm_emb_path: str | Path,
     indexer_path: str | Path,
     mm_emb_batch_size: int = 200_000,
     mm_scan_log_every: int = 20,
     l2_normalize: bool = False,
-) -> TokenizerEmbeddingBundle:
+) -> ItemEmbeddingBundle:
     started_at = time.perf_counter()
     LOGGER.info(
         "Loading RQ-VAE embeddings: mm_emb=%s indexer=%s",
@@ -67,7 +67,7 @@ def load_tokenizer_embeddings(
         int(embeddings.shape[1]),
         time.perf_counter() - started_at,
     )
-    return TokenizerEmbeddingBundle(
+    return ItemEmbeddingBundle(
         item_ids=item_ids,
         embeddings=embeddings,
         mm_embeddings=mm_embeddings,
@@ -76,11 +76,11 @@ def load_tokenizer_embeddings(
     )
 
 
-def load_precomputed_tokenizer_embeddings(
+def load_precomputed_item_embeddings(
     embedding_path: str | Path,
-) -> TokenizerEmbeddingBundle:
+) -> ItemEmbeddingBundle:
     item_ids, embeddings, metadata = load_precomputed_embedding_parquet(embedding_path)
-    return TokenizerEmbeddingBundle(
+    return ItemEmbeddingBundle(
         item_ids=item_ids,
         embeddings=embeddings.to(dtype=torch.float32),
         mm_embeddings=None,

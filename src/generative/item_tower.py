@@ -25,8 +25,7 @@ STABLE_ITEM_FEATURE_IDS: tuple[str, ...] = (
     "116",
 )
 FINALIST_ITEM_FEATURE_IDS = STABLE_ITEM_FEATURE_IDS
-TOKENIZER_ITEM_FEATURE_IDS = STABLE_ITEM_FEATURE_IDS
-RETRIEVAL_ITEM_FEATURE_IDS = STABLE_ITEM_FEATURE_IDS
+DEFAULT_ITEM_FEATURE_IDS = STABLE_ITEM_FEATURE_IDS
 
 
 def _hash_positive_ids(values: torch.Tensor, bucket_size: int) -> torch.Tensor:
@@ -74,9 +73,9 @@ class ItemFeatureLookup:
     mm81_embeddings: torch.Tensor | None = None
     mm82_item_ids: torch.Tensor | None = None
     mm82_embeddings: torch.Tensor | None = None
-    context_feature_ids: tuple[str, ...] = ()
-    context_feature_vocab_sizes: tuple[int, ...] = ()
-    context_feature_matrix: torch.Tensor | None = None
+    hotness_ids: tuple[str, ...] = ()
+    hotness_vocab_sizes: tuple[int, ...] = ()
+    hotness_matrix: torch.Tensor | None = None
 
     @classmethod
     def from_sparse_store(
@@ -102,12 +101,12 @@ class ItemFeatureLookup:
             mm82_embeddings=_store_embeddings(mm82_store),
         )
 
-    def with_context_features(
+    def with_hotness(
         self,
         *,
-        context_feature_ids: tuple[str, ...],
-        context_feature_vocab_sizes: tuple[int, ...],
-        context_feature_matrix: torch.Tensor,
+        hotness_ids: tuple[str, ...],
+        hotness_vocab_sizes: tuple[int, ...],
+        hotness_matrix: torch.Tensor,
     ) -> ItemFeatureLookup:
         return ItemFeatureLookup(
             feature_ids=self.feature_ids,
@@ -119,9 +118,9 @@ class ItemFeatureLookup:
             mm81_embeddings=self.mm81_embeddings,
             mm82_item_ids=self.mm82_item_ids,
             mm82_embeddings=self.mm82_embeddings,
-            context_feature_ids=tuple(context_feature_ids),
-            context_feature_vocab_sizes=tuple(int(size) for size in context_feature_vocab_sizes),
-            context_feature_matrix=context_feature_matrix.to(dtype=torch.long).contiguous(),
+            hotness_ids=tuple(hotness_ids),
+            hotness_vocab_sizes=tuple(int(size) for size in hotness_vocab_sizes),
+            hotness_matrix=hotness_matrix.to(dtype=torch.long).contiguous(),
         )
 
     @property
@@ -129,8 +128,8 @@ class ItemFeatureLookup:
         return len(self.feature_ids)
 
     @property
-    def context_feature_count(self) -> int:
-        return len(self.context_feature_ids)
+    def hotness_count(self) -> int:
+        return len(self.hotness_ids)
 
     @property
     def mm81_dim(self) -> int:
@@ -165,12 +164,12 @@ class ItemFeatureLookup:
             requested_item_ids=item_ids,
         ).to(dtype=torch.float32)
 
-    def lookup_context(self, item_ids: torch.Tensor) -> torch.Tensor | None:
-        if self.context_feature_matrix is None or self.context_feature_count == 0:
+    def lookup_hotness(self, item_ids: torch.Tensor) -> torch.Tensor | None:
+        if self.hotness_matrix is None or self.hotness_count == 0:
             return None
         return _lookup_rows(
             source_item_ids=self.item_ids,
-            source_matrix=self.context_feature_matrix,
+            source_matrix=self.hotness_matrix,
             requested_item_ids=item_ids,
         ).to(dtype=torch.long)
 
@@ -186,9 +185,9 @@ class ItemFeatureLookup:
         mm82 = self.lookup_mm82(item_ids)
         if mm82 is not None:
             output["item_mm82_embeddings"] = mm82.to(device=target_device, dtype=torch.float32)
-        context = self.lookup_context(item_ids)
-        if context is not None:
-            output["item_context_feature_ids"] = context.to(device=target_device, dtype=torch.long)
+        hotness = self.lookup_hotness(item_ids)
+        if hotness is not None:
+            output["item_hotness_ids"] = hotness.to(device=target_device, dtype=torch.long)
         return output
 
 
@@ -215,13 +214,12 @@ class _ItemTowerBranch(torch.nn.Module):
         sparse_base_dim: int,
         feature_hash_size: int | None,
         dropout: float,
-        use_item_id_embedding: bool,
         item_id_dim: int,
         item_hash_size: int,
         mm81_input_dim: int,
         mm82_input_dim: int,
-        context_feature_vocab_sizes: tuple[int, ...] = (),
-        context_feature_dim: int = 32,
+        hotness_vocab_sizes: tuple[int, ...] = (),
+        hotness_dim: int = 32,
         mm_projection_dim: int,
         cross_feature_pairs: tuple[tuple[str, str], ...] = (),
         cross_hash_size: int = 200_003,
@@ -233,13 +231,12 @@ class _ItemTowerBranch(torch.nn.Module):
         self.selected_feature_ids = tuple(str(feature_id) for feature_id in selected_feature_ids)
         self.feature_vocab_sizes = tuple(int(size) for size in feature_vocab_sizes)
         self.output_dim = int(output_dim)
-        self.use_item_id_embedding = bool(use_item_id_embedding) and int(item_id_dim) > 0
-        self.item_id_dim = max(0, int(item_id_dim))
+        self.item_id_dim = max(1, int(item_id_dim))
         self.item_hash_size = max(2, int(item_hash_size))
         self.mm81_input_dim = max(0, int(mm81_input_dim))
         self.mm82_input_dim = max(0, int(mm82_input_dim))
-        self.context_feature_vocab_sizes = tuple(int(size) for size in context_feature_vocab_sizes)
-        self.context_feature_dim = max(1, int(context_feature_dim))
+        self.hotness_vocab_sizes = tuple(int(size) for size in hotness_vocab_sizes)
+        self.hotness_dim = max(1, int(hotness_dim))
         self.mm_projection_dim = max(1, int(mm_projection_dim))
         self.cross_hash_size = max(2, int(cross_hash_size))
         self.feature_hash_size = None if feature_hash_size is None else max(2, int(feature_hash_size))
@@ -256,11 +253,7 @@ class _ItemTowerBranch(torch.nn.Module):
             self.selected_indices.append(idx)
             self.selected_vocab_sizes.append(int(self.feature_vocab_sizes[idx]))
 
-        self.item_embedding = (
-            torch.nn.Embedding(self.item_hash_size, self.item_id_dim, padding_idx=0)
-            if self.use_item_id_embedding
-            else None
-        )
+        self.item_embedding = torch.nn.Embedding(self.item_hash_size, self.item_id_dim, padding_idx=0)
 
         self.feature_embeddings = torch.nn.ModuleList()
         self.feature_dims: list[int] = []
@@ -276,7 +269,7 @@ class _ItemTowerBranch(torch.nn.Module):
             self.feature_dims.append(int(dim))
             self.feature_embedding_sizes.append(int(embedding_size))
             self.feature_uses_hash.append(int(embedding_size) < int(full_embedding_size))
-            self.feature_embeddings.append(torch.nn.Embedding(int(embedding_size), int(dim), padding_idx=0))
+            self.feature_embeddings.append(torch.nn.Embedding(int(embedding_size), int(dim)))
 
         self.cross_pairs = tuple((str(left), str(right)) for left, right in cross_feature_pairs)
         self.cross_pair_indices = []
@@ -285,22 +278,20 @@ class _ItemTowerBranch(torch.nn.Module):
                 continue
             self.cross_pair_indices.append((feature_index[left], feature_index[right]))
         self.cross_embeddings = torch.nn.ModuleList(
-            torch.nn.Embedding(self.cross_hash_size, self.cross_dim, padding_idx=0)
+            torch.nn.Embedding(self.cross_hash_size, self.cross_dim)
             for _ in self.cross_pair_indices
         )
-        self.context_embeddings = torch.nn.ModuleList(
-            torch.nn.Embedding(max(1, int(vocab_size)) + 1, self.context_feature_dim, padding_idx=0)
-            for vocab_size in self.context_feature_vocab_sizes
+        self.hotness_embeddings = torch.nn.ModuleList(
+            torch.nn.Embedding(max(1, int(vocab_size)) + 1, self.hotness_dim)
+            for vocab_size in self.hotness_vocab_sizes
         )
 
         self.mm81_projection = self._build_mm_projection(self.mm81_input_dim)
         self.mm82_projection = self._build_mm_projection(self.mm82_input_dim)
 
-        input_dim = 0
-        if self.item_embedding is not None:
-            input_dim += self.item_id_dim
+        input_dim = self.item_id_dim
         input_dim += sum(self.feature_dims)
-        input_dim += len(self.context_embeddings) * self.context_feature_dim
+        input_dim += len(self.hotness_embeddings) * self.hotness_dim
         input_dim += len(self.cross_embeddings) * self.cross_dim
         if self.mm81_projection is not None:
             input_dim += self.mm_projection_dim
@@ -338,16 +329,13 @@ class _ItemTowerBranch(torch.nn.Module):
         *,
         item_ids: torch.Tensor,
         item_feature_ids: torch.Tensor,
-        item_context_feature_ids: torch.Tensor | None = None,
+        item_hotness_ids: torch.Tensor | None = None,
         item_mm81_embeddings: torch.Tensor | None = None,
         item_mm82_embeddings: torch.Tensor | None = None,
     ) -> torch.Tensor:
         item_ids = item_ids.to(dtype=torch.long)
         item_feature_ids = item_feature_ids.to(device=item_ids.device, dtype=torch.long)
-        pieces: list[torch.Tensor] = []
-
-        if self.item_embedding is not None:
-            pieces.append(self.item_embedding(_hash_positive_ids(item_ids, self.item_hash_size)))
+        pieces: list[torch.Tensor] = [self.item_embedding(_hash_positive_ids(item_ids, self.item_hash_size))]
 
         if item_feature_ids.shape[-1] != len(self.all_feature_ids):
             raise ValueError(
@@ -367,24 +355,24 @@ class _ItemTowerBranch(torch.nn.Module):
                 feature_values = raw_values.clamp(min=0, max=max(1, int(vocab_size)))
             pieces.append(embedding(feature_values))
 
-        if self.context_embeddings:
-            if item_context_feature_ids is None:
-                context_values = torch.zeros(
-                    (*item_ids.shape, len(self.context_embeddings)),
+        if self.hotness_embeddings:
+            if item_hotness_ids is None:
+                hotness_values = torch.zeros(
+                    (*item_ids.shape, len(self.hotness_embeddings)),
                     device=item_ids.device,
                     dtype=torch.long,
                 )
             else:
-                context_values = item_context_feature_ids.to(device=item_ids.device, dtype=torch.long)
-            if context_values.shape[-1] != len(self.context_embeddings):
+                hotness_values = item_hotness_ids.to(device=item_ids.device, dtype=torch.long)
+            if hotness_values.shape[-1] != len(self.hotness_embeddings):
                 raise ValueError(
-                    f"Expected item_context_feature_ids last dim={len(self.context_embeddings)}, "
-                    f"got {context_values.shape[-1]}"
+                    f"Expected item_hotness_ids last dim={len(self.hotness_embeddings)}, "
+                    f"got {hotness_values.shape[-1]}"
                 )
-            for context_idx, (embedding, vocab_size) in enumerate(
-                zip(self.context_embeddings, self.context_feature_vocab_sizes)
+            for hotness_idx, (embedding, vocab_size) in enumerate(
+                zip(self.hotness_embeddings, self.hotness_vocab_sizes)
             ):
-                pieces.append(embedding(context_values[..., int(context_idx)].clamp(min=0, max=max(1, int(vocab_size)))))
+                pieces.append(embedding(hotness_values[..., int(hotness_idx)].clamp(min=0, max=max(1, int(vocab_size)))))
 
         for embedding, (left_idx, right_idx) in zip(self.cross_embeddings, self.cross_pair_indices):
             pieces.append(embedding(self._cross_ids(item_feature_ids, left_idx, right_idx)))
@@ -422,107 +410,38 @@ class TrainableItemTower(torch.nn.Module):
         feature_hash_size: int | None = None,
         item_hash_size: int = 1_000_003,
         dropout: float = 0.1,
-        use_item_id_embedding: bool = True,
         normalize_output: bool = True,
-        tokenizer_feature_ids: tuple[str, ...] = TOKENIZER_ITEM_FEATURE_IDS,
-        retrieval_feature_ids: tuple[str, ...] = RETRIEVAL_ITEM_FEATURE_IDS,
-        tokenizer_mm81_dim: int = 0,
-        retrieval_mm81_dim: int = 0,
-        retrieval_mm82_dim: int = 0,
-        context_feature_vocab_sizes: tuple[int, ...] = (),
-        context_feature_dim: int = 32,
+        selected_feature_ids: tuple[str, ...] = DEFAULT_ITEM_FEATURE_IDS,
+        mm81_dim: int = 0,
+        mm82_dim: int = 0,
+        hotness_vocab_sizes: tuple[int, ...] = (),
+        hotness_dim: int = 32,
         mm_projection_dim: int = 128,
-        retrieval_cross_feature_pairs: tuple[tuple[str, str], ...] = (),
-        retrieval_cross_hash_size: int = 200_003,
-        retrieval_cross_dim: int | None = None,
-        include_tokenizer_tower: bool = True,
-        include_retrieval_tower: bool = True,
     ) -> None:
         super().__init__()
         if len(feature_ids) != len(feature_vocab_sizes):
             raise ValueError("feature_ids and feature_vocab_sizes must have the same length.")
-        if not include_tokenizer_tower and not include_retrieval_tower:
-            raise ValueError("TrainableItemTower requires at least one enabled branch.")
         self.feature_ids = tuple(str(feature_id) for feature_id in feature_ids)
         self.feature_vocab_sizes = tuple(int(size) for size in feature_vocab_sizes)
         self.output_dim = int(output_dim)
         self.max_item_id = max(1, int(max_item_id))
 
-        self.tokenizer_tower = None
-        if include_tokenizer_tower:
-            self.tokenizer_tower = _ItemTowerBranch(
-                all_feature_ids=self.feature_ids,
-                selected_feature_ids=tuple(str(feature_id) for feature_id in tokenizer_feature_ids),
-                feature_vocab_sizes=self.feature_vocab_sizes,
-                output_dim=int(output_dim),
-                sparse_base_dim=int(sparse_base_dim),
-                feature_hash_size=feature_hash_size,
-                dropout=float(dropout),
-                use_item_id_embedding=False,
-                item_id_dim=0,
-                item_hash_size=int(item_hash_size),
-                mm81_input_dim=int(tokenizer_mm81_dim),
-                mm82_input_dim=0,
-                mm_projection_dim=int(mm_projection_dim),
-                cross_feature_pairs=(),
-                normalize_output=bool(normalize_output),
-            )
-        self.retrieval_tower = None
-        if include_retrieval_tower:
-            self.retrieval_tower = _ItemTowerBranch(
-                all_feature_ids=self.feature_ids,
-                selected_feature_ids=tuple(str(feature_id) for feature_id in retrieval_feature_ids),
-                feature_vocab_sizes=self.feature_vocab_sizes,
-                output_dim=int(output_dim),
-                sparse_base_dim=int(sparse_base_dim),
-                feature_hash_size=feature_hash_size,
-                dropout=float(dropout),
-                use_item_id_embedding=bool(use_item_id_embedding),
-                item_id_dim=int(item_id_dim),
-                item_hash_size=int(item_hash_size),
-                mm81_input_dim=int(retrieval_mm81_dim),
-                mm82_input_dim=int(retrieval_mm82_dim),
-                context_feature_vocab_sizes=tuple(int(size) for size in context_feature_vocab_sizes),
-                context_feature_dim=int(context_feature_dim),
-                mm_projection_dim=int(mm_projection_dim),
-                cross_feature_pairs=tuple((str(left), str(right)) for left, right in retrieval_cross_feature_pairs),
-                cross_hash_size=int(retrieval_cross_hash_size),
-                cross_dim=retrieval_cross_dim,
-                normalize_output=bool(normalize_output),
-            )
-
-    def embed_tokenizer(
-        self,
-        *,
-        item_ids: torch.Tensor,
-        item_feature_ids: torch.Tensor,
-        item_mm81_embeddings: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        if self.tokenizer_tower is None:
-            raise RuntimeError("Tokenizer item tower is not part of this model.")
-        return self.tokenizer_tower(
-            item_ids=item_ids,
-            item_feature_ids=item_feature_ids,
-            item_mm81_embeddings=item_mm81_embeddings,
-        )
-
-    def embed_retrieval(
-        self,
-        *,
-        item_ids: torch.Tensor,
-        item_feature_ids: torch.Tensor,
-        item_context_feature_ids: torch.Tensor | None = None,
-        item_mm81_embeddings: torch.Tensor | None = None,
-        item_mm82_embeddings: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        if self.retrieval_tower is None:
-            raise RuntimeError("Retrieval item tower is not part of this model.")
-        return self.retrieval_tower(
-            item_ids=item_ids,
-            item_feature_ids=item_feature_ids,
-            item_context_feature_ids=item_context_feature_ids,
-            item_mm81_embeddings=item_mm81_embeddings,
-            item_mm82_embeddings=item_mm82_embeddings,
+        self.item_tower = _ItemTowerBranch(
+            all_feature_ids=self.feature_ids,
+            selected_feature_ids=tuple(str(feature_id) for feature_id in selected_feature_ids),
+            feature_vocab_sizes=self.feature_vocab_sizes,
+            output_dim=int(output_dim),
+            sparse_base_dim=int(sparse_base_dim),
+            feature_hash_size=feature_hash_size,
+            dropout=float(dropout),
+            item_id_dim=int(item_id_dim),
+            item_hash_size=int(item_hash_size),
+            mm81_input_dim=int(mm81_dim),
+            mm82_input_dim=int(mm82_dim),
+            hotness_vocab_sizes=tuple(int(size) for size in hotness_vocab_sizes),
+            hotness_dim=int(hotness_dim),
+            mm_projection_dim=int(mm_projection_dim),
+            normalize_output=bool(normalize_output),
         )
 
     def forward(
@@ -530,27 +449,17 @@ class TrainableItemTower(torch.nn.Module):
         *,
         item_ids: torch.Tensor,
         item_feature_ids: torch.Tensor,
-        item_context_feature_ids: torch.Tensor | None = None,
+        item_hotness_ids: torch.Tensor | None = None,
         item_mm81_embeddings: torch.Tensor | None = None,
         item_mm82_embeddings: torch.Tensor | None = None,
-        tower: str = "retrieval",
     ) -> torch.Tensor:
-        tower_name = str(tower).strip().lower()
-        if tower_name == "tokenizer":
-            return self.embed_tokenizer(
-                item_ids=item_ids,
-                item_feature_ids=item_feature_ids,
-                item_mm81_embeddings=item_mm81_embeddings,
-            )
-        if tower_name == "retrieval":
-            return self.embed_retrieval(
-                item_ids=item_ids,
-                item_feature_ids=item_feature_ids,
-                item_context_feature_ids=item_context_feature_ids,
-                item_mm81_embeddings=item_mm81_embeddings,
-                item_mm82_embeddings=item_mm82_embeddings,
-            )
-        raise ValueError(f"Unsupported item tower branch: {tower!r}")
+        return self.item_tower(
+            item_ids=item_ids,
+            item_feature_ids=item_feature_ids,
+            item_hotness_ids=item_hotness_ids,
+            item_mm81_embeddings=item_mm81_embeddings,
+            item_mm82_embeddings=item_mm82_embeddings,
+        )
 
 
 def embed_item_ids_with_tower(
@@ -558,14 +467,12 @@ def embed_item_ids_with_tower(
     model: torch.nn.Module,
     item_feature_lookup: ItemFeatureLookup,
     item_ids: torch.Tensor,
-    tower: str = "retrieval",
 ) -> torch.Tensor:
     feature_batch = item_feature_lookup.lookup_batch(item_ids, device=item_ids.device)
     return model.embed_item_ids(
         item_ids=feature_batch["item_ids"],
         item_feature_ids=feature_batch["item_feature_ids"],
-        item_context_feature_ids=feature_batch.get("item_context_feature_ids") if str(tower) == "retrieval" else None,
+        item_hotness_ids=feature_batch.get("item_hotness_ids"),
         item_mm81_embeddings=feature_batch.get("item_mm81_embeddings"),
         item_mm82_embeddings=feature_batch.get("item_mm82_embeddings"),
-        tower=tower,
     )

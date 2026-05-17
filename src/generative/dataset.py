@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import logging
 from pathlib import Path
 from typing import Any, Iterable
@@ -45,7 +46,7 @@ def _extract_feature_values(value: Any) -> list[int]:
 
 
 @dataclass(frozen=True, slots=True)
-class TargetLogQ:
+class LogQ:
     item_logq: torch.Tensor
     min_logq: float
     supervised_position_count: int
@@ -57,7 +58,7 @@ class TargetLogQ:
 
 @dataclass(frozen=True, slots=True)
 class LogQBuildResult:
-    target_logq: TargetLogQ
+    logq: LogQ
     item_hotness: torch.Tensor
 
 
@@ -256,10 +257,11 @@ def _time_gap_bucket_id(
     return min(int(bucket_count) - 1, max(1, int(bucket)))
 
 
-def _timestamp_bucket_id(timestamp: int | None, bucket_count: int) -> int:
-    if timestamp is None or int(timestamp) <= 0 or int(bucket_count) <= 1:
-        return 0
-    return int(timestamp) % (int(bucket_count) - 1) + 1
+def _timestamp_bucket_id(timestamp: int | None, bucket_count: int) -> tuple[int, int]:
+    if timestamp is None or int(timestamp) <= 0:
+        return 0, 0
+    dt = datetime.fromtimestamp(int(timestamp), tz=timezone.utc)
+    return int(dt.hour) + 1, int(dt.weekday()) + 1
 
 
 def _build_input_tensors(
@@ -278,6 +280,8 @@ def _build_input_tensors(
     event_action_ids = torch.zeros(sequence_len, dtype=torch.long)
     event_time_gap_ids = torch.zeros(sequence_len, dtype=torch.long)
     event_timestamp_ids = torch.zeros(sequence_len, dtype=torch.long)
+    event_weekday_ids = torch.zeros(sequence_len, dtype=torch.long)
+    event_timestamp_seconds = torch.zeros(sequence_len, dtype=torch.long)
     token_type_ids = torch.zeros(sequence_len, dtype=torch.long)
     event_mask = torch.zeros(sequence_len, dtype=torch.bool)
 
@@ -292,7 +296,10 @@ def _build_input_tensors(
                 bucket_count=int(time_gap_bucket_count),
             )
         )
-        event_timestamp_ids[event_idx] = int(_timestamp_bucket_id(timestamp, int(timestamp_bucket_count)))
+        hour_id, weekday_id = _timestamp_bucket_id(timestamp, int(timestamp_bucket_count))
+        event_timestamp_ids[event_idx] = int(hour_id)
+        event_weekday_ids[event_idx] = int(weekday_id)
+        event_timestamp_seconds[event_idx] = 0 if timestamp is None else max(0, int(timestamp))
         event_mask[event_idx] = True
         previous_timestamp = None if timestamp is None else int(timestamp)
 
@@ -302,6 +309,8 @@ def _build_input_tensors(
         "event_action_ids": event_action_ids,
         "event_time_gap_ids": event_time_gap_ids,
         "event_timestamp_ids": event_timestamp_ids,
+        "event_weekday_ids": event_weekday_ids,
+        "event_timestamp_seconds": event_timestamp_seconds,
         "token_type_ids": token_type_ids,
         "event_mask": event_mask,
         "user_sparse": user_sparse,
@@ -414,31 +423,17 @@ def _sample_batch_shared_negatives(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     if int(negative_count) <= 0:
         return torch.empty((0,), dtype=torch.long), None
-    seen_item_ids = batch["event_item_ids"][batch["event_mask"]]
-    seen_item_ids = torch.unique(seen_item_ids[seen_item_ids > 0])
     if sampling_item_ids is None or sampling_probs is None:
         if int(fallback_item_pool.numel()) == 0:
             raise ValueError("Cannot sample InfoNCE negatives from an empty item pool.")
-        allowed_pool = fallback_item_pool
-        if int(seen_item_ids.numel()) > 0:
-            allowed_pool = fallback_item_pool[~torch.isin(fallback_item_pool, seen_item_ids)]
-        if int(allowed_pool.numel()) == 0:
-            raise ValueError("Cannot sample InfoNCE negatives after excluding all batch history items.")
-        indices = torch.randint(0, int(allowed_pool.numel()), (int(negative_count),), dtype=torch.long)
-        return allowed_pool.index_select(0, indices).to(dtype=torch.long), None
+        indices = torch.randint(0, int(fallback_item_pool.numel()), (int(negative_count),), dtype=torch.long)
+        return fallback_item_pool.index_select(0, indices).to(dtype=torch.long), None
 
-    allowed_mask = torch.ones_like(sampling_item_ids, dtype=torch.bool)
-    if int(seen_item_ids.numel()) > 0:
-        allowed_mask = ~torch.isin(sampling_item_ids, seen_item_ids)
-    if not bool(allowed_mask.any()):
-        raise ValueError("Cannot sample InfoNCE negatives after excluding all batch history items.")
-    allowed_item_ids = sampling_item_ids[allowed_mask]
-    allowed_probs = sampling_probs[allowed_mask].to(dtype=torch.float32)
-    allowed_probs = allowed_probs / allowed_probs.sum()
-    indices = torch.multinomial(allowed_probs, num_samples=int(negative_count), replacement=True)
-    negative_item_ids = allowed_item_ids.index_select(0, indices).to(dtype=torch.long)
-    negative_logq = allowed_probs.index_select(0, indices).log().to(dtype=torch.float32)
-    return negative_item_ids, negative_logq
+    probs = sampling_probs.to(dtype=torch.float32)
+    probs = probs / probs.sum()
+    indices = torch.multinomial(probs, num_samples=int(negative_count), replacement=True)
+    negative_item_ids = sampling_item_ids.index_select(0, indices).to(dtype=torch.long)
+    return negative_item_ids, None
 
 
 def _add_infonce_negative_pool(
@@ -452,14 +447,22 @@ def _add_infonce_negative_pool(
     if int(negative_item_ids.numel()) == 0:
         return batch
     batch["infonce_negative_item_ids"] = negative_item_ids
-    if negative_logq is not None:
-        batch["negative_logq"] = negative_logq
-    elif item_logq is not None and min_logq is not None:
+    if item_logq is not None and min_logq is not None:
         batch["negative_logq"] = _lookup_item_logq(negative_item_ids, item_logq, float(min_logq))
+    elif negative_logq is not None:
+        batch["negative_logq"] = negative_logq
     return batch
 
 
-def _build_item_logq_tensor(item_frequency: dict[int, int], sampling_power: float = 0.75) -> LogQBuildResult:
+def _hotness_bucket(values: torch.Tensor, bucket_count: int) -> torch.Tensor:
+    if int(bucket_count) <= 1:
+        return torch.zeros_like(values, dtype=torch.long)
+    positive = values.to(dtype=torch.float32).clamp(min=0)
+    bucket = torch.floor(torch.log2(positive + 1.0)).to(dtype=torch.long) + 1
+    return torch.where(values > 0, bucket.clamp(max=int(bucket_count)), torch.zeros_like(bucket))
+
+
+def _build_item_logq_tensor(item_frequency: dict[int, int], sampling_power: float = 0.75, hotness_bucket_count: int = 32) -> LogQBuildResult:
     if not item_frequency:
         raise ValueError("Cannot build GST logq from empty item frequency.")
     filtered_frequency = {int(item_id): int(count) for item_id, count in item_frequency.items() if int(item_id) >= 0 and int(count) > 0}
@@ -478,8 +481,8 @@ def _build_item_logq_tensor(item_frequency: dict[int, int], sampling_power: floa
     item_logq = torch.full((int(max_item_id) + 1,), float(min_logq), dtype=torch.float32)
     item_logq[sampling_item_ids] = log_probs
     item_hotness = torch.zeros((int(max_item_id) + 1,), dtype=torch.long)
-    item_hotness[sampling_item_ids] = frequency_tensor.to(dtype=torch.long)
-    target_logq = TargetLogQ(
+    item_hotness[sampling_item_ids] = _hotness_bucket(frequency_tensor.to(dtype=torch.long), int(hotness_bucket_count))
+    logq = LogQ(
         item_logq=item_logq.contiguous(),
         min_logq=float(min_logq),
         supervised_position_count=int(sum(filtered_frequency.values())),
@@ -488,7 +491,7 @@ def _build_item_logq_tensor(item_frequency: dict[int, int], sampling_power: floa
         sampling_probs=sampling_probs,
         sampling_power=float(power),
     )
-    return LogQBuildResult(target_logq=target_logq, item_hotness=item_hotness.contiguous())
+    return LogQBuildResult(logq=logq, item_hotness=item_hotness.contiguous())
 
 
 def build_item_logq(
@@ -497,6 +500,7 @@ def build_item_logq(
     max_len: int,
     scanner_batch_size: int = 2048,
     sampling_power: float = 0.75,
+    hotness_bucket_count: int = 32,
 ) -> LogQBuildResult:
     dataset = ds.dataset(str(seq_path), format="parquet")
     scanner = dataset.scanner(columns=["seq"], batch_size=int(scanner_batch_size))
@@ -509,7 +513,11 @@ def build_item_logq(
             events = _raw_item_events(seq)[-int(max_len) :]
             for item_id, _, _ in events:
                 item_frequency[int(item_id)] = item_frequency.get(int(item_id), 0) + 1
-    return _build_item_logq_tensor(item_frequency, sampling_power=float(sampling_power))
+    return _build_item_logq_tensor(
+        item_frequency,
+        sampling_power=float(sampling_power),
+        hotness_bucket_count=int(hotness_bucket_count),
+    )
 
 
 class TrainDataset(IterableDataset[dict[str, torch.Tensor]]):

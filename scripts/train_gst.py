@@ -18,16 +18,17 @@ from src.generative.evaluation import infer_results
 from src.baseline.evaluator import evaluate_topk_predictions
 from src.generative.script_utils import (
     build_generative_model,
+    load_matching_state_dict_by_shape,
     load_item_hotness_cache,
     load_sid_runtime,
-    load_target_logq_cache,
+    load_logq_cache,
     resolve_generative_lengths,
     resolve_item_feature_lookup_from_config,
     resolve_item_hotness_cache_path,
     resolve_logq_cache_path,
     resolve_user_feature_store_from_config,
     save_item_hotness_cache,
-    save_target_logq_cache,
+    save_logq_cache,
 )
 from src.generative.trainer import train_one_epoch
 from src.utils.config import load_yaml
@@ -38,6 +39,22 @@ from src.utils.seed import set_seed
 
 def _resolve_path(path: str | Path) -> Path:
     return Path(path).expanduser().resolve()
+
+
+def _parse_hard_negative_schedule(value: object) -> tuple[tuple[int, int], ...]:
+    if not value:
+        return ()
+    schedule: list[tuple[int, int]] = []
+    for item in value:
+        if isinstance(item, dict):
+            start_step = int(item["start_step"])
+            topk = int(item["topk"])
+        else:
+            start_step = int(item[0])
+            topk = int(item[1])
+        if topk > 0:
+            schedule.append((start_step, topk))
+    return tuple(sorted(schedule, key=lambda item: int(item[0])))
 
 
 
@@ -58,16 +75,16 @@ def main() -> None:
     )
     parser.add_argument("--output-path", required=True)
     parser.add_argument("--resume-checkpoint")
+    parser.add_argument("--item-tower-init-checkpoint")
     parser.add_argument("--scanner-batch-size", type=int)
     parser.add_argument("--click-action", type=int, default=1)
     parser.add_argument("--log-every-steps", type=int, default=200)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--item-feature-cache-dir", default="data/processed/cache/item_features")
     parser.add_argument("--item-feature-cache-dtype", default="float16")
-    parser.add_argument("--item-context-cache-path", default="data/processed/generative/item_context_features.pt")
+    parser.add_argument("--item-hotness-cache-path", default="data/processed/generative/item_hotness.pt")
     parser.add_argument("--item-hotness-bucket-count", type=int, default=32)
-    parser.add_argument("--item-context-feature-dim", type=int, default=32)
-    parser.add_argument("--disable-item-context-features", action="store_true")
+    parser.add_argument("--item-hotness-dim", type=int, default=32)
     parser.add_argument("--early-stop-patience", type=int)
     parser.add_argument("--early-stop-min-delta", type=float)
     parser.add_argument("--early-stop-min-epochs", type=int)
@@ -88,13 +105,14 @@ def main() -> None:
     mm82_emb_arg_path = _resolve_path(args.mm82_emb_path) if args.mm82_emb_path else None
     output_path = _resolve_path(args.output_path)
     resume_checkpoint_path = _resolve_path(args.resume_checkpoint) if args.resume_checkpoint else None
+    item_tower_init_checkpoint_path = _resolve_path(args.item_tower_init_checkpoint) if args.item_tower_init_checkpoint else None
     user_feat_arg_path = _resolve_path(args.user_feat_path) if args.user_feat_path else None
     item_feature_cache_dir = _resolve_path(args.item_feature_cache_dir) if args.item_feature_cache_dir else None
 
     setup_logging()
     logger = logging.getLogger(__name__)
     config = load_yaml(config_path)
-    config["item_context_feature_dim"] = int(args.item_context_feature_dim)
+    config["item_hotness_dim"] = int(args.item_hotness_dim)
     set_seed(42)
 
     architecture = str(config.get("architecture", "gst")).strip().lower()
@@ -156,9 +174,10 @@ def main() -> None:
     early_stop_min_delta = max(0.0, early_stop_min_delta)
     early_stop_min_epochs = max(1, early_stop_min_epochs)
     eval_top_k = int(config.get("eval_top_k", 10))
-    eval_beam_size = int(config.get("eval_beam_size", config.get("beam_size", 1)))
+    eval_beam_size = int(config.get("eval_beam_size", 20))
+    eval_max_samples = int(config.get("eval_max_samples", 5000))
 
-    target_logq = None
+    logq = None
     item_hotness = None
     sampling_power = float(config.get("sampling_power", 0.75))
     resolved_logq_cache_path = resolve_logq_cache_path(config.get("logq_cache_path"))
@@ -166,7 +185,7 @@ def main() -> None:
     if bool(config.get("logq_debias", True)):
         if resolved_logq_cache_path is not None and resolved_logq_cache_path.exists():
             try:
-                target_logq = load_target_logq_cache(resolved_logq_cache_path, sampling_power=sampling_power)
+                logq = load_logq_cache(resolved_logq_cache_path, sampling_power=sampling_power)
                 logger.info("GST LogQ cache loaded: path=%s", resolved_logq_cache_path)
             except ValueError as exc:
                 logger.info("GST LogQ cache rebuild required: path=%s reason=%s", resolved_logq_cache_path, exc)
@@ -176,19 +195,20 @@ def main() -> None:
                 logger.info("GST item hotness cache loaded: path=%s", resolved_hotness_cache_path)
             except ValueError as exc:
                 logger.info("GST item hotness cache rebuild required: path=%s reason=%s", resolved_hotness_cache_path, exc)
-        if target_logq is None or item_hotness is None:
+        if logq is None or item_hotness is None:
             logq_build = build_item_logq(
                 seq_path=str(seq_path),
                 max_len=max_len,
                 scanner_batch_size=scanner_batch_size,
                 sampling_power=sampling_power,
+                hotness_bucket_count=int(args.item_hotness_bucket_count),
             )
-            target_logq = logq_build.target_logq
+            logq = logq_build.logq
             item_hotness = logq_build.item_hotness
             if resolved_logq_cache_path is not None:
-                save_target_logq_cache(
+                save_logq_cache(
                     resolved_logq_cache_path,
-                    target_logq,
+                    logq,
                     seq_path=seq_path,
                     max_len=max_len,
                     item_sid_path=item_sid_path,
@@ -200,16 +220,17 @@ def main() -> None:
                     item_hotness,
                     seq_path=seq_path,
                     max_len=max_len,
+                    hotness_bucket_count=int(args.item_hotness_bucket_count),
                     item_sid_path=item_sid_path,
                 )
                 logger.info("GST item hotness cache saved: path=%s", resolved_hotness_cache_path)
         logger.info(
             "GST LogQ debias enabled: unique_items=%d supervised_positions=%d min_logq=%.6f sampling_power=%.4f sampling_items=%d",
-            target_logq.unique_item_count,
-            target_logq.supervised_position_count,
-            target_logq.min_logq,
-            target_logq.sampling_power,
-            int(target_logq.sampling_item_ids.numel()),
+            logq.unique_item_count,
+            logq.supervised_position_count,
+            logq.min_logq,
+            logq.sampling_power,
+            int(logq.sampling_item_ids.numel()),
         )
 
     item_feature_lookup, item_feat_path, indexer_path = resolve_item_feature_lookup_from_config(
@@ -222,21 +243,21 @@ def main() -> None:
         scanner_batch_size=scanner_batch_size,
         cache_dir=item_feature_cache_dir,
         cache_dtype=str(args.item_feature_cache_dtype),
-        item_context_seq_paths=(seq_path,),
-        item_context_enabled=not bool(args.disable_item_context_features),
-        item_context_cache_path=args.item_context_cache_path,
+        item_hotness_seq_paths=(seq_path,),
+        item_hotness_enabled=True,
+        item_hotness_cache_path=args.item_hotness_cache_path,
         item_hotness_bucket_count=int(args.item_hotness_bucket_count),
         item_hotness=item_hotness,
         logger=logger,
     )
     if item_feature_lookup is not None:
         logger.info(
-            "Item feature lookup loaded: item_feat_path=%s indexer_path=%s items=%d features=%s context_features=%s",
+            "Item feature lookup loaded: item_feat_path=%s indexer_path=%s items=%d features=%s hotness=%s",
             item_feat_path,
             indexer_path,
             int(item_feature_lookup.item_ids.numel()),
             list(item_feature_lookup.feature_ids),
-            list(item_feature_lookup.context_feature_ids),
+            list(item_feature_lookup.hotness_ids),
         )
         logger.info(
             "Item dense feature lookup loaded: mm81_dim=%d mm82_dim=%d",
@@ -253,10 +274,10 @@ def main() -> None:
         click_action=int(args.click_action),
         time_gap_bucket_count=int(config.get("time_gap_bucket_count", 64)),
         timestamp_bucket_count=int(config.get("timestamp_bucket_count", 8192)),
-        item_logq=None if target_logq is None else target_logq.item_logq,
-        min_logq=None if target_logq is None else target_logq.min_logq,
-        negative_sampling_item_ids=None if target_logq is None else target_logq.sampling_item_ids,
-        negative_sampling_probs=None if target_logq is None else target_logq.sampling_probs,
+        item_logq=None if logq is None else logq.item_logq,
+        min_logq=None if logq is None else logq.min_logq,
+        negative_sampling_item_ids=None if logq is None else logq.sampling_item_ids,
+        negative_sampling_probs=None if logq is None else logq.sampling_probs,
         exposure_negative_loss_weight=float(config.get("exposure_negative_loss_weight", 0.2)),
         infonce_num_negatives=int(config.get("infonce_num_negatives", 0)),
     )
@@ -291,7 +312,6 @@ def main() -> None:
         max_seq_len=token_seq_len,
         user_feature_store=user_feature_store,
         item_feature_lookup=item_feature_lookup,
-        item_tower_role="retrieval",
     ).to(config["device"])
     total_params = sum(int(parameter.numel()) for parameter in model.parameters())
     trainable_params = sum(int(parameter.numel()) for parameter in model.parameters() if parameter.requires_grad)
@@ -305,6 +325,14 @@ def main() -> None:
         state_dict = torch.load(resume_checkpoint_path, map_location=str(config["device"]))
         model.load_state_dict(state_dict)
         logger.info("Model weights loaded from checkpoint: path=%s", resume_checkpoint_path)
+    elif item_tower_init_checkpoint_path is not None:
+        load_matching_state_dict_by_shape(
+            model=model.item_tower,
+            checkpoint_path=item_tower_init_checkpoint_path,
+            device=config["device"],
+            logger=logger,
+        )
+        logger.info("Item tower warm-started from tokenizer checkpoint: path=%s", item_tower_init_checkpoint_path)
     optimizer = torch.optim.Adam(model.parameters(), lr=float(config["lr"]), weight_decay=1e-5)
 
     def _snapshot_state_dict() -> dict[str, torch.Tensor]:
@@ -337,6 +365,7 @@ def main() -> None:
             dense_rerank_alpha=float(config.get("dense_rerank_alpha", 0.2)),
             num_workers=0,
             log_every_steps=int(args.eval_log_every_batches),
+            max_samples=eval_max_samples,
             logger=logger,
         )
         predictions = [[int(item_id) for item_id in result["predictions"]] for result in results]
@@ -345,6 +374,9 @@ def main() -> None:
         return float(report.ndcg_at_10)
 
     total_epochs = int(config["epochs"])
+    hard_negative_schedule = _parse_hard_negative_schedule(config.get("hard_negative_schedule", ()))
+    logger.info("GST hard negative schedule: %s", list(hard_negative_schedule))
+    global_step = 0
     best_loss = float("inf")
     best_ndcg10 = float("-inf")
     best_epoch = 0
@@ -364,12 +396,16 @@ def main() -> None:
             item_feature_lookup=item_feature_lookup,
             sid_loss_weight=float(config.get("sid_loss_weight", 1.0)),
             infonce_loss_weight=float(config.get("infonce_loss_weight", 1.0)),
+            sid_level_loss_weights=tuple(float(value) for value in config.get("sid_level_loss_weights", [1.0, 0.5])),
             infonce_temperature=float(config.get("infonce_temperature", 0.1)),
+            hard_negative_schedule=hard_negative_schedule,
+            initial_global_step=int(global_step),
             epoch_index=epoch_idx + 1,
             total_epochs=total_epochs,
             log_every_steps=int(args.log_every_steps),
             logger=logger,
         )
+        global_step += max(0, int(last_report.steps))
         epochs_ran = epoch_idx + 1
         epoch_checkpoint_path = output_path.with_name(f"{output_path.stem}.epoch{epochs_ran:03d}{output_path.suffix}")
         epoch_checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
@@ -442,6 +478,7 @@ def main() -> None:
         metrics["best_val_ndcg10"] = float(best_ndcg10)
         metrics["eval_top_k"] = int(eval_top_k)
         metrics["eval_beam_size"] = int(eval_beam_size)
+        metrics["eval_max_samples"] = int(eval_max_samples)
         metrics["valid_target_path"] = None if valid_target_path is None else str(valid_target_path)
         metrics["early_stop_rerank_mode"] = str(args.early_stop_rerank_mode)
         metrics["epochs_ran"] = int(epochs_ran)
@@ -473,9 +510,9 @@ def main() -> None:
         metrics["logq_debias"] = bool(config.get("logq_debias", True))
         metrics["logq_cache_path"] = None if resolved_logq_cache_path is None else str(resolved_logq_cache_path)
         metrics["item_hotness_cache_path"] = None if resolved_hotness_cache_path is None else str(resolved_hotness_cache_path)
-        metrics["logq_unique_item_count"] = None if target_logq is None else int(target_logq.unique_item_count)
-        metrics["logq_supervised_position_count"] = None if target_logq is None else int(target_logq.supervised_position_count)
-        metrics["logq_min"] = None if target_logq is None else float(target_logq.min_logq)
+        metrics["logq_unique_item_count"] = None if logq is None else int(logq.unique_item_count)
+        metrics["logq_supervised_position_count"] = None if logq is None else int(logq.supervised_position_count)
+        metrics["logq_min"] = None if logq is None else float(logq.min_logq)
         metrics["unknown_sid"] = list(unknown_sid) if unknown_sid is not None else None
         metrics["unknown_sid_item_count"] = int(unknown_sid_item_count)
         metrics["training_objective"] = "next_item_hierarchical_sid_and_infonce"

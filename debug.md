@@ -32,7 +32,7 @@ SASRec范式，LLM时代的序列推荐baseline
 - 构建codebook的embedding来自于融合的embedding。这个embedding是输入了物品静态稀疏信息，多模态embedding（加物品稀疏信息，一是为了学习更好的特征，因为OnePiece明确说了多模态覆盖不够；二是一定程度上解决数据集中没有多模态embedding物品的冷启动问题）。这个embedding是通过一个对比学习任务学习得到的。将用户序列输入进序列模型中，取next item作为正样本，随机采样作为负样本（基于流行度采样，logQ修正），计算InfoNCE损失。这样做的目的是为了让这个embedding学到更合适的在序列上下文语义，而不是简单的保留主embedding的重构损失（这样的语义只有item的静态信息）。这样得到的embedding去训练codebook，得到的sid更能对齐下游的sid任务。
 - 将多模态embedding输入RQ-VAE构建得到sid后，直接把sid作为token输入到sequence model中去，然后这个sid会经过sequence model本身的tokenizer得到它的另一种token_id，然后经过sequence model自己的embedding变成新的embedding，而不是走codebook中的embedding。
 - 测试时会碰到无sid的item，冷启动问题，这个时候就设置一个统一的sid，代表未见过的item（注意，sid本身能解决冷启动的问题，但关键是要有这个item的多模态embedding）
-- 试了试RQ-KMeans，codebook三级，每级大小8192（学习OneRec），再加上每隔几次迭代就balance一下，冲突率降低了很多。
+- 试了试RQ-KMeans，codebook二级，每级大小8192（学习OneRec），再加上每隔几次迭代就balance一下，冲突率降低了很多。
 - 试了试直接用原始多模态embedding进行codebook的构建。一是不全，会出现有item没有分配到sid，然后统一分配到unknown sid的情况，导致后面训练与解码困难；二是冲突率比较高，达到了40%左右。如果用item tower经过InfoNCE训出来的item embedding，由于这个训练过程是next click item，因此学到的embedding是带有协同过滤信号的序列语义的embedding，更好构建SID codebook；同时还能弥补多模态embedding缺失的问题
 
 ## 工程

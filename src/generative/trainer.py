@@ -43,13 +43,12 @@ class TrainReport:
     supervised_positions: int
     sid_level_losses: tuple[float, ...]
     sid_level_hit10: tuple[float, ...]
+    steps: int = 0
 
 
 @dataclass(slots=True)
 class ItemEmbeddingTrainReport:
     loss: float
-    tokenizer_loss: float
-    retrieval_loss: float
     supervised_positions: int
 
 
@@ -60,24 +59,39 @@ def _weighted_mean(losses: torch.Tensor, sample_weight: torch.Tensor | None) -> 
     return (losses * weights).sum() / weights.sum().clamp_min(1e-12)
 
 
+def _scheduled_hard_negative_topk(
+    *,
+    global_step: int,
+    negative_count: int,
+    schedule: tuple[tuple[int, int], ...],
+) -> int:
+    if int(negative_count) <= 0:
+        return 0
+    for start_step, topk in sorted(schedule, key=lambda item: int(item[0]), reverse=True):
+        if int(global_step) >= int(start_step):
+            return max(1, min(int(negative_count), int(topk)))
+    return 0
+
+
 def _infonce_loss(
     query_embeddings: torch.Tensor,
     target_embeddings: torch.Tensor,
     target_item_ids: torch.Tensor,
     temperature: float,
-    target_logq: torch.Tensor | None = None,
+    logq: torch.Tensor | None = None,
     negative_embeddings: torch.Tensor | None = None,
     negative_item_ids: torch.Tensor | None = None,
     negative_logq: torch.Tensor | None = None,
     seen_negative_mask: torch.Tensor | None = None,
     sample_weight: torch.Tensor | None = None,
+    hard_negative_topk: int = 0,
 ) -> torch.Tensor:
     if int(query_embeddings.shape[0]) == 0:
         return query_embeddings.new_zeros(())
 
     positive_logits = (query_embeddings * target_embeddings).sum(dim=-1, keepdim=True) / float(temperature)
-    if target_logq is not None:
-        positive_logits = positive_logits - target_logq.to(dtype=positive_logits.dtype).unsqueeze(-1)
+    if logq is not None:
+        positive_logits = positive_logits - logq.to(dtype=positive_logits.dtype).unsqueeze(-1)
 
     if negative_embeddings is not None and negative_item_ids is not None and int(negative_embeddings.shape[0]) > 0:
         negative_logits = torch.matmul(query_embeddings, negative_embeddings.T) / float(temperature)
@@ -87,13 +101,15 @@ def _infonce_loss(
         if seen_negative_mask is not None:
             same_item_mask = same_item_mask | seen_negative_mask.to(device=same_item_mask.device, dtype=torch.bool)
         negative_logits = negative_logits.masked_fill(same_item_mask, torch.finfo(negative_logits.dtype).min)
+        if 0 < int(hard_negative_topk) < int(negative_logits.shape[1]):
+            negative_logits = torch.topk(negative_logits, k=int(hard_negative_topk), dim=1).values
         logits = torch.cat([positive_logits, negative_logits], dim=1)
         labels = torch.zeros(logits.shape[0], device=logits.device, dtype=torch.long)
         return _weighted_mean(F.cross_entropy(logits, labels, reduction="none"), sample_weight)
 
     similarity_matrix = torch.matmul(query_embeddings, target_embeddings.T) / float(temperature)
-    if target_logq is not None:
-        similarity_matrix = similarity_matrix - target_logq.to(dtype=similarity_matrix.dtype).unsqueeze(0)
+    if logq is not None:
+        similarity_matrix = similarity_matrix - logq.to(dtype=similarity_matrix.dtype).unsqueeze(0)
     labels = torch.arange(similarity_matrix.shape[0], device=similarity_matrix.device, dtype=torch.long)
     return _weighted_mean(F.cross_entropy(similarity_matrix, labels, reduction="none"), sample_weight)
 
@@ -106,7 +122,10 @@ def train_one_epoch(
     item_feature_lookup: ItemFeatureLookup,
     sid_loss_weight: float = 1.0,
     infonce_loss_weight: float = 1.0,
+    sid_level_loss_weights: tuple[float, ...] | None = None,
     infonce_temperature: float = 0.1,
+    hard_negative_schedule: tuple[tuple[int, int], ...] = (),
+    initial_global_step: int = 0,
     epoch_index: int = 1,
     total_epochs: int = 1,
     log_every_steps: int = 200,
@@ -127,12 +146,11 @@ def train_one_epoch(
     if not use_item_tower:
         raise RuntimeError("GST training requires a trainable item_tower.")
 
-    def lookup_item_embeddings(item_ids: torch.Tensor, *, tower: str) -> torch.Tensor:
+    def lookup_item_embeddings(item_ids: torch.Tensor) -> torch.Tensor:
         return embed_item_ids_with_tower(
             model=model,
             item_feature_lookup=item_feature_lookup,
             item_ids=item_ids,
-            tower=tower,
         )
 
     for batch in loader:
@@ -142,17 +160,19 @@ def train_one_epoch(
 
         optimizer.zero_grad(set_to_none=True)
         with torch.cuda.amp.autocast(enabled=str(device).startswith("cuda")):
-            event_item_embeddings = lookup_item_embeddings(batch["event_item_ids"], tower="retrieval")
-            target_item_embeddings = lookup_item_embeddings(batch["target_item_ids"], tower="retrieval")
+            event_item_embeddings = lookup_item_embeddings(batch["event_item_ids"])
+            target_item_embeddings = lookup_item_embeddings(batch["target_item_ids"])
             negative_item_embeddings = None
             if "infonce_negative_item_ids" in batch:
-                negative_item_embeddings = lookup_item_embeddings(batch["infonce_negative_item_ids"], tower="retrieval")
+                negative_item_embeddings = lookup_item_embeddings(batch["infonce_negative_item_ids"])
 
             output = model(
                 event_item_embeddings=event_item_embeddings,
                 event_action_ids=batch["event_action_ids"],
                 event_time_gap_ids=batch["event_time_gap_ids"],
                 event_timestamp_ids=batch["event_timestamp_ids"],
+                event_weekday_ids=batch["event_weekday_ids"],
+                event_timestamp_seconds=batch["event_timestamp_seconds"],
                 token_type_ids=batch["token_type_ids"],
                 event_mask=batch["event_mask"],
                 user_id=batch["user_id"],
@@ -182,7 +202,12 @@ def train_one_epoch(
                 hits = (top_indices == masked_targets.unsqueeze(-1)).any(dim=-1).float().mean().item()
                 sid_level_hit10_values.append(float(hits))
 
-            sid_loss = torch.stack(sid_level_losses).sum() if sid_level_losses else event_item_embeddings.new_zeros(())
+            sid_loss = event_item_embeddings.new_zeros(())
+            for level_idx, level_loss in enumerate(sid_level_losses):
+                level_weight = 1.0
+                if sid_level_loss_weights is not None and level_idx < len(sid_level_loss_weights):
+                    level_weight = float(sid_level_loss_weights[level_idx])
+                sid_loss = sid_loss + float(level_weight) * level_loss
 
             masked_query = output.query_embeddings[loss_mask]
             normalized_targets = F.normalize(target_item_embeddings, p=2.0, dim=-1, eps=1e-12)
@@ -203,17 +228,25 @@ def train_one_epoch(
                 loss_mask=loss_mask,
                 negative_item_ids=negative_item_ids,
             )
+            hard_negative_topk = 0
+            if negative_item_ids is not None:
+                hard_negative_topk = _scheduled_hard_negative_topk(
+                    global_step=int(initial_global_step) + steps,
+                    negative_count=int(negative_item_ids.numel()),
+                    schedule=hard_negative_schedule,
+                )
             infonce_loss = _infonce_loss(
                 query_embeddings=masked_query,
                 target_embeddings=masked_target_embeddings,
                 target_item_ids=masked_target_item_ids,
                 temperature=float(infonce_temperature),
-                target_logq=masked_positive_logq,
+                logq=masked_positive_logq,
                 negative_embeddings=normalized_negative_embeddings,
                 negative_item_ids=negative_item_ids,
                 negative_logq=negative_logq,
                 seen_negative_mask=seen_negative_mask,
                 sample_weight=masked_weights,
+                hard_negative_topk=hard_negative_topk,
             )
             loss = float(sid_loss_weight) * sid_loss + float(infonce_loss_weight) * infonce_loss
 
@@ -243,7 +276,7 @@ def train_one_epoch(
             logger.info(
                 (
                     "Epoch %d/%d step %d loss=%.6f sid_loss=%.6f infonce=%.6f "
-                    "supervised_positions=%d %s %s"
+                    "hard_negative_topk=%d supervised_positions=%d %s %s"
                 ),
                 epoch_index,
                 total_epochs,
@@ -251,6 +284,7 @@ def train_one_epoch(
                 float(loss.item()),
                 float(sid_loss.item()),
                 float(infonce_loss.item()),
+                int(hard_negative_topk),
                 supervised_positions,
                 level_loss_log,
                 level_hit_log,
@@ -264,6 +298,7 @@ def train_one_epoch(
             supervised_positions=0,
             sid_level_losses=tuple(0.0 for _ in sid_level_loss_sums),
             sid_level_hit10=tuple(0.0 for _ in sid_level_hit_sums),
+            steps=0,
         )
 
     sid_level_hit10 = tuple(
@@ -277,6 +312,7 @@ def train_one_epoch(
         supervised_positions=int(total_supervised_positions),
         sid_level_losses=tuple(value / steps for value in sid_level_loss_sums),
         sid_level_hit10=sid_level_hit10,
+        steps=int(steps),
     )
 
 
@@ -303,7 +339,6 @@ def train_one_epoch_item_embeddings(
             model=model,
             item_feature_lookup=item_feature_lookup,
             item_ids=item_ids,
-            tower="tokenizer",
         )
 
     total_loss = 0.0
@@ -348,7 +383,7 @@ def train_one_epoch_item_embeddings(
                 target_embeddings=F.normalize(masked_target_embeddings, p=2.0, dim=-1, eps=1e-12),
                 target_item_ids=masked_target_item_ids,
                 temperature=float(infonce_temperature),
-                target_logq=positive_logq,
+                logq=positive_logq,
                 negative_embeddings=(
                     None
                     if negative_embeddings is None
@@ -386,7 +421,7 @@ def train_one_epoch_item_embeddings(
 
         if logger is not None and (steps == 1 or steps % max(1, int(log_every_steps)) == 0):
             logger.info(
-                "Epoch %d/%d step %d tokenizer_loss=%.6f supervised_positions=%d",
+                "Epoch %d/%d step %d item_pretrain_loss=%.6f supervised_positions=%d",
                 epoch_index,
                 total_epochs,
                 steps,
@@ -397,14 +432,10 @@ def train_one_epoch_item_embeddings(
     if steps == 0:
         return ItemEmbeddingTrainReport(
             loss=0.0,
-            tokenizer_loss=0.0,
-            retrieval_loss=0.0,
             supervised_positions=0,
         )
     average_loss = total_loss / steps
     return ItemEmbeddingTrainReport(
         loss=average_loss,
-        tokenizer_loss=average_loss,
-        retrieval_loss=0.0,
         supervised_positions=int(total_supervised_positions),
     )

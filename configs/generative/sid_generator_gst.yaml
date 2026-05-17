@@ -5,7 +5,7 @@ hidden_size: 512
 num_layers: 6
 num_heads: 8
 dropout: 0.1
-batch_size: 512
+batch_size: 256
 epochs: 3
 lr: 0.0005
 item_tower_pretrain_epochs: 1
@@ -21,22 +21,19 @@ user_feature_hash_size: 5003
 click_action: 1
 use_item_tower: true
 item_feature_ids: ["100", "117", "118", "101", "102", "119", "120", "114", "112", "121", "115", "122", "116"]
-tokenizer_item_feature_ids: ["100", "117", "118", "101", "102", "119", "120", "114", "112", "121", "115", "122", "116"]
-retrieval_item_feature_ids: ["100", "117", "118", "101", "102", "119", "120", "114", "112", "121", "115", "122", "116"]
+shared_item_feature_ids: ["100", "117", "118", "101", "102", "119", "120", "114", "112", "121", "115", "122", "116"]
 mm81_emb_path: data/raw/TencentGR-1M/mm_emb/emb_81_32_parquet
 mm82_emb_path: data/raw/TencentGR-1M/mm_emb/emb_82_1024_parquet
-retrieval_use_mm82: false
+item_tower_use_mm82: false
 item_tower_output_dim: 512
-retrieval_item_id_dim: 64
+item_tower_item_id_dim: 64
 item_tower_item_hash_size: 100003
 item_tower_sparse_base_dim: 64
 item_tower_feature_hash_size: 100003
 item_tower_mm_projection_dim: 64
 item_tower_dropout: 0.1
-retrieval_use_item_id_embedding: true
+use_item_embedding_film: false
 item_tower_normalize_output: true
-retrieval_cross_feature_pairs: []
-retrieval_cross_hash_size: 200003
 item_feat_log_every: 500
 mm_scan_log_every: 10
 time_gap_bucket_count: 64
@@ -48,13 +45,18 @@ dense_rerank: true
 dense_rerank_mode: hybrid
 dense_rerank_alpha: 0.2
 sid_loss_weight: 1.0
+sid_level_loss_weights: [1.0, 0.5]
 infonce_loss_weight: 1.0
 infonce_temperature: 0.02
 logq_debias: true
 logq_cache_path: data/processed/generative
 exposure_negative_loss_weight: 0.2
 sampling_power: 0.75
-infonce_num_negatives: 1024
+infonce_num_negatives: 4096
+hard_negative_schedule:
+  - [500, 2048]
+  - [1500, 1024]
+  - [2500, 512]
 early_stop_patience: 2
 early_stop_min_delta: 0.005
 early_stop_min_epochs: 3

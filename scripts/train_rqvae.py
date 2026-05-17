@@ -11,7 +11,7 @@ from _bootstrap import bootstrap
 
 bootstrap()
 
-from src.semantic_id.embedding_loader import load_precomputed_tokenizer_embeddings, load_tokenizer_embeddings
+from src.semantic_id.embedding_loader import load_precomputed_item_embeddings, load_item_embeddings
 from src.semantic_id.script_utils import resolve_input_l2_normalize, write_run_manifest
 from src.semantic_id.trainer import build_rqvae, fit_rqvae, rqvae_config_from_dict
 from src.utils.config import load_yaml
@@ -73,7 +73,7 @@ def main() -> None:
     if embedding_path is not None:
         embedding_source = str(args.embedding_source or "precomputed_parquet")
         logger.info("Loading precomputed embeddings: embedding_path=%s source=%s", embedding_path, embedding_source)
-        bundle = load_precomputed_tokenizer_embeddings(embedding_path)
+        bundle = load_precomputed_item_embeddings(embedding_path)
     else:
         if mm_emb_path is None or indexer_path is None:
             raise ValueError("Either --embedding-path or both --mm-emb-path and --indexer-path must be provided.")
@@ -93,7 +93,7 @@ def main() -> None:
             if args.mm_scan_log_every is not None
             else config_dict.get("mm_scan_log_every", 20)
         )
-        bundle = load_tokenizer_embeddings(
+        bundle = load_item_embeddings(
             mm_emb_path=mm_emb_path,
             indexer_path=indexer_path,
             mm_emb_batch_size=mm_emb_batch_size,

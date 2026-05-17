@@ -14,8 +14,8 @@ bootstrap()
 
 from src.semantic_id.embedding_loader import (
     load_indexer_item_map,
-    load_precomputed_tokenizer_embeddings,
-    load_tokenizer_embeddings,
+    load_precomputed_item_embeddings,
+    load_item_embeddings,
 )
 from src.semantic_id.index import (
     build_sid_to_items,
@@ -229,7 +229,7 @@ def main() -> None:
             embedding_path,
             str(args.embedding_source or "precomputed_parquet"),
         )
-        embedding_bundle = load_precomputed_tokenizer_embeddings(embedding_path)
+        embedding_bundle = load_precomputed_item_embeddings(embedding_path)
     else:
         if mm_emb_path is None:
             raise ValueError("Either --embedding-path or --mm-emb-path must be provided.")
@@ -243,7 +243,7 @@ def main() -> None:
             if args.mm_scan_log_every is not None
             else config_dict.get("mm_scan_log_every", 20)
         )
-        embedding_bundle = load_tokenizer_embeddings(
+        embedding_bundle = load_item_embeddings(
             mm_emb_path=mm_emb_path,
             indexer_path=indexer_path,
             mm_emb_batch_size=mm_emb_batch_size,

@@ -20,8 +20,8 @@ Options:
   --user-feat-path PATH
   --mm81-emb-path PATH
   --mm82-emb-path PATH
-  --tokenizer-tower-ckpt-path PATH
-  --tokenizer-emb-path PATH
+  --item-tower-ckpt-path PATH
+  --item-emb-path PATH
   --rqkmeans-config PATH
   --rqkmeans-ckpt-path PATH
   --item-sid-path PATH
@@ -35,10 +35,9 @@ Options:
   --click-action N
   --top-k N
   --beam-size N
-  --item-context-cache-path PATH
+  --item-hotness-cache-path PATH
   --item-hotness-bucket-count N
-  --item-context-feature-dim N
-  --disable-item-context-features
+  --item-hotness-dim N
   --help
 EOF
 }
@@ -74,12 +73,12 @@ INDEXER_PATH="${INDEXER_PATH:-$PROJECT_ROOT/data/raw/TencentGR-1M/indexer.pkl}"
 USER_FEAT_PATH="${USER_FEAT_PATH:-$PROJECT_ROOT/data/raw/TencentGR-1M/user_feat}"
 MM81_EMB_PATH="${MM81_EMB_PATH:-$PROJECT_ROOT/data/raw/TencentGR-1M/mm_emb/emb_81_32_parquet}"
 MM82_EMB_PATH="${MM82_EMB_PATH:-$PROJECT_ROOT/data/raw/TencentGR-1M/mm_emb/emb_82_1024_parquet}"
-RETRIEVAL_USE_MM82="${RETRIEVAL_USE_MM82:-0}"
+ITEM_TOWER_USE_MM82="${ITEM_TOWER_USE_MM82:-0}"
 
 SPLIT_IF_MISSING="${SPLIT_IF_MISSING:-1}"
 SPLIT_BATCH_SIZE="${SPLIT_BATCH_SIZE:-100000}"
-TOKENIZER_TOWER_IF_MISSING="${TOKENIZER_TOWER_IF_MISSING:-1}"
-TOKENIZER_EMB_IF_MISSING="${TOKENIZER_EMB_IF_MISSING:-1}"
+ITEM_TOWER_IF_MISSING="${ITEM_TOWER_IF_MISSING:-1}"
+ITEM_EMB_IF_MISSING="${ITEM_EMB_IF_MISSING:-1}"
 SEMANTIC_IF_MISSING="${SEMANTIC_IF_MISSING:-1}"
 
 ARTIFACT_DIR="${ARTIFACT_DIR:-$PROJECT_ROOT/data/processed}"
@@ -87,8 +86,8 @@ CHECKPOINT_DIR="${CHECKPOINT_DIR:-$PROJECT_ROOT/outputs/checkpoints}"
 REPORT_DIR="${REPORT_DIR:-$PROJECT_ROOT/outputs/reports}"
 LOG_ROOT="${LOG_ROOT:-$PROJECT_ROOT/outputs/logs}"
 
-TOKENIZER_TOWER_CKPT_PATH="${TOKENIZER_TOWER_CKPT_PATH:-}"
-TOKENIZER_EMB_PATH="${TOKENIZER_EMB_PATH:-}"
+ITEM_TOWER_CKPT_PATH="${ITEM_TOWER_CKPT_PATH:-}"
+ITEM_EMB_PATH="${ITEM_EMB_PATH:-}"
 RQKMEANS_CKPT_PATH="${RQKMEANS_CKPT_PATH:-}"
 ITEM_SID_PATH="${ITEM_SID_PATH:-}"
 SID_TO_ITEMS_PATH="${SID_TO_ITEMS_PATH:-}"
@@ -102,10 +101,9 @@ NUM_WORKERS="${NUM_WORKERS:-2}"
 CLICK_ACTION="${CLICK_ACTION:-1}"
 TOP_K="${TOP_K:-30}"
 BEAM_SIZE="${BEAM_SIZE:-20}"
-ITEM_CONTEXT_CACHE_PATH="${ITEM_CONTEXT_CACHE_PATH:-$ARTIFACT_DIR/generative/item_context_features.pt}"
+ITEM_HOTNESS_CACHE_PATH="${ITEM_HOTNESS_CACHE_PATH:-$ARTIFACT_DIR/generative/item_hotness.pt}"
 ITEM_HOTNESS_BUCKET_COUNT="${ITEM_HOTNESS_BUCKET_COUNT:-32}"
-ITEM_CONTEXT_FEATURE_DIM="${ITEM_CONTEXT_FEATURE_DIM:-32}"
-ITEM_CONTEXT_FEATURES_ENABLED="${ITEM_CONTEXT_FEATURES_ENABLED:-1}"
+ITEM_HOTNESS_DIM="${ITEM_HOTNESS_DIM:-32}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -119,9 +117,9 @@ while [[ $# -gt 0 ]]; do
     --indexer-path) INDEXER_PATH="$2"; shift 2 ;;
     --user-feat-path) USER_FEAT_PATH="$2"; shift 2 ;;
     --mm81-emb-path) MM81_EMB_PATH="$2"; shift 2 ;;
-    --mm82-emb-path) MM82_EMB_PATH="$2"; RETRIEVAL_USE_MM82=1; shift 2 ;;
-    --tokenizer-tower-ckpt-path) TOKENIZER_TOWER_CKPT_PATH="$2"; shift 2 ;;
-    --tokenizer-emb-path) TOKENIZER_EMB_PATH="$2"; shift 2 ;;
+    --mm82-emb-path) MM82_EMB_PATH="$2"; ITEM_TOWER_USE_MM82=1; shift 2 ;;
+    --item-tower-ckpt-path) ITEM_TOWER_CKPT_PATH="$2"; shift 2 ;;
+    --item-emb-path) ITEM_EMB_PATH="$2"; shift 2 ;;
     --rqkmeans-config) RQKMEANS_CONFIG="$2"; shift 2 ;;
     --rqkmeans-ckpt-path) RQKMEANS_CKPT_PATH="$2"; shift 2 ;;
     --item-sid-path) ITEM_SID_PATH="$2"; shift 2 ;;
@@ -135,10 +133,9 @@ while [[ $# -gt 0 ]]; do
     --click-action) CLICK_ACTION="$2"; shift 2 ;;
     --top-k) TOP_K="$2"; shift 2 ;;
     --beam-size) BEAM_SIZE="$2"; shift 2 ;;
-    --item-context-cache-path) ITEM_CONTEXT_CACHE_PATH="$2"; shift 2 ;;
+    --item-hotness-cache-path) ITEM_HOTNESS_CACHE_PATH="$2"; shift 2 ;;
     --item-hotness-bucket-count) ITEM_HOTNESS_BUCKET_COUNT="$2"; shift 2 ;;
-    --item-context-feature-dim) ITEM_CONTEXT_FEATURE_DIM="$2"; shift 2 ;;
-    --disable-item-context-features) ITEM_CONTEXT_FEATURES_ENABLED=0; shift ;;
+    --item-hotness-dim) ITEM_HOTNESS_DIM="$2"; shift 2 ;;
     --help|-h) usage; exit 0 ;;
     *)
       echo "[ERROR] Unknown argument: $1" >&2
@@ -148,8 +145,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-TOKENIZER_TOWER_CKPT_PATH="${TOKENIZER_TOWER_CKPT_PATH:-$CHECKPOINT_DIR/tokenizer_item_tower.pt}"
-TOKENIZER_EMB_PATH="${TOKENIZER_EMB_PATH:-$ARTIFACT_DIR/tokenizer_item_tower/tokenizer_embedding.parquet}"
+ITEM_TOWER_CKPT_PATH="${ITEM_TOWER_CKPT_PATH:-$CHECKPOINT_DIR/item_tower.pt}"
+ITEM_EMB_PATH="${ITEM_EMB_PATH:-$ARTIFACT_DIR/item_tower/item_embedding.parquet}"
 RQKMEANS_CKPT_PATH="${RQKMEANS_CKPT_PATH:-$CHECKPOINT_DIR/rqkmeans.npz}"
 ITEM_SID_PATH="${ITEM_SID_PATH:-$ARTIFACT_DIR/semantic_id/item_sid.parquet}"
 SID_TO_ITEMS_PATH="${SID_TO_ITEMS_PATH:-$ARTIFACT_DIR/semantic_id/sid_to_items.json}"
@@ -160,8 +157,8 @@ EVAL_REPORT_PATH="${EVAL_REPORT_PATH:-$REPORT_DIR/offline_eval_${RUN_TAG}.json}"
 
 mkdir -p \
   "$(dirname "$TRAIN_SEQ_PATH")" \
-  "$(dirname "$TOKENIZER_TOWER_CKPT_PATH")" \
-  "$(dirname "$TOKENIZER_EMB_PATH")" \
+  "$(dirname "$ITEM_TOWER_CKPT_PATH")" \
+  "$(dirname "$ITEM_EMB_PATH")" \
   "$(dirname "$RQKMEANS_CKPT_PATH")" \
   "$(dirname "$ITEM_SID_PATH")" \
   "$(dirname "$SID_TO_ITEMS_PATH")" \
@@ -169,12 +166,12 @@ mkdir -p \
   "$(dirname "$CHECKPOINT_PATH")" \
   "$(dirname "$PREDICTIONS_PATH")" \
   "$(dirname "$EVAL_REPORT_PATH")" \
-  "$(dirname "$ITEM_CONTEXT_CACHE_PATH")" \
+  "$(dirname "$ITEM_HOTNESS_CACHE_PATH")" \
   "$LOG_ROOT"
 
 SPLIT_LOG_PATH="$LOG_ROOT/split_${RUN_TAG}.log"
-TOKENIZER_TOWER_LOG_PATH="$LOG_ROOT/train_tokenizer_item_tower_${RUN_TAG}.log"
-EXPORT_TOKENIZER_LOG_PATH="$LOG_ROOT/export_tokenizer_item_tower_${RUN_TAG}.log"
+ITEM_TOWER_LOG_PATH="$LOG_ROOT/train_item_tower_${RUN_TAG}.log"
+EXPORT_ITEM_EMB_LOG_PATH="$LOG_ROOT/export_item_tower_${RUN_TAG}.log"
 TRAIN_RQKMEANS_LOG_PATH="$LOG_ROOT/train_rqkmeans_${RUN_TAG}.log"
 TRAIN_LOG_PATH="$LOG_ROOT/train_gst_${RUN_TAG}.log"
 INFER_LOG_PATH="$LOG_ROOT/infer_gst_${RUN_TAG}.log"
@@ -210,42 +207,49 @@ common_item_args=(
   --indexer-path "$INDEXER_PATH"
   --mm81-emb-path "$MM81_EMB_PATH"
 )
-if [[ "$RETRIEVAL_USE_MM82" == "1" ]]; then
+if [[ "$ITEM_TOWER_USE_MM82" == "1" ]]; then
   common_item_args+=(--mm82-emb-path "$MM82_EMB_PATH")
 fi
 
-if [[ ! -e "$TOKENIZER_TOWER_CKPT_PATH" ]]; then
-  if [[ "$TOKENIZER_TOWER_IF_MISSING" != "1" ]]; then
-    echo "[ERROR] Missing tokenizer tower checkpoint and TOKENIZER_TOWER_IF_MISSING=0: $TOKENIZER_TOWER_CKPT_PATH" >&2
+if [[ ! -e "$ITEM_TOWER_CKPT_PATH" ]]; then
+  if [[ "$ITEM_TOWER_IF_MISSING" != "1" ]]; then
+    echo "[ERROR] Missing item tower checkpoint and ITEM_TOWER_IF_MISSING=0: $ITEM_TOWER_CKPT_PATH" >&2
     exit 1
   fi
-  echo "[INFO] Training tokenizer item tower..."
-  train_tokenizer_tower_cmd=(
-    "$PYTHON_BIN" scripts/train_tokenizer_item_tower.py
+  echo "[INFO] Training item tower..."
+  train_item_tower_cmd=(
+    "$PYTHON_BIN" scripts/train_item_tower.py
     --seq-path "$TRAIN_SEQ_PATH"
     --config "$CONFIG"
-    --output-path "$TOKENIZER_TOWER_CKPT_PATH"
+    --output-path "$ITEM_TOWER_CKPT_PATH"
     --click-action "$CLICK_ACTION"
+    --item-hotness-cache-path "$ITEM_HOTNESS_CACHE_PATH"
+    --item-hotness-bucket-count "$ITEM_HOTNESS_BUCKET_COUNT"
+    --item-hotness-dim "$ITEM_HOTNESS_DIM"
+    --log-every-steps 10
     --num-workers "$NUM_WORKERS"
     "${common_item_args[@]}"
   )
   if [[ -e "$USER_FEAT_PATH" ]]; then
-    train_tokenizer_tower_cmd+=(--user-feat-path "$USER_FEAT_PATH")
+    train_item_tower_cmd+=(--user-feat-path "$USER_FEAT_PATH")
   fi
-  "${train_tokenizer_tower_cmd[@]}" 2>&1 | tee "$TOKENIZER_TOWER_LOG_PATH"
+  "${train_item_tower_cmd[@]}" 2>&1 | tee "$ITEM_TOWER_LOG_PATH"
 fi
 
-if [[ ! -e "$TOKENIZER_EMB_PATH" ]]; then
-  if [[ "$TOKENIZER_EMB_IF_MISSING" != "1" ]]; then
-    echo "[ERROR] Missing tokenizer embedding and TOKENIZER_EMB_IF_MISSING=0: $TOKENIZER_EMB_PATH" >&2
+if [[ ! -e "$ITEM_EMB_PATH" ]]; then
+  if [[ "$ITEM_EMB_IF_MISSING" != "1" ]]; then
+    echo "[ERROR] Missing item embedding and ITEM_EMB_IF_MISSING=0: $ITEM_EMB_PATH" >&2
     exit 1
   fi
-  echo "[INFO] Exporting tokenizer item embeddings for SID construction..."
-  "$PYTHON_BIN" scripts/export_tokenizer_item_tower_embeddings.py \
+  echo "[INFO] Exporting item embeddings for SID construction..."
+  "$PYTHON_BIN" scripts/export_item_tower_embeddings.py \
     --config "$CONFIG" \
-    --checkpoint "$TOKENIZER_TOWER_CKPT_PATH" \
-    --output-path "$TOKENIZER_EMB_PATH" \
-    "${common_item_args[@]}" 2>&1 | tee "$EXPORT_TOKENIZER_LOG_PATH"
+    --checkpoint "$ITEM_TOWER_CKPT_PATH" \
+    --output-path "$ITEM_EMB_PATH" \
+    --item-hotness-cache-path "$ITEM_HOTNESS_CACHE_PATH" \
+    --item-hotness-bucket-count "$ITEM_HOTNESS_BUCKET_COUNT" \
+    --item-hotness-dim "$ITEM_HOTNESS_DIM" \
+    "${common_item_args[@]}" 2>&1 | tee "$EXPORT_ITEM_EMB_LOG_PATH"
 fi
 
 if [[ ! -e "$ITEM_SID_PATH" ]]; then
@@ -253,12 +257,12 @@ if [[ ! -e "$ITEM_SID_PATH" ]]; then
     echo "[ERROR] Missing item SID artifact and SEMANTIC_IF_MISSING=0: $ITEM_SID_PATH" >&2
     exit 1
   fi
-  echo "[INFO] Building SID with RQ-KMeans from tokenizer item embeddings..."
+  echo "[INFO] Building SID with RQ-KMeans from item embeddings..."
   "$PYTHON_BIN" scripts/train_rqkmeans.py \
     --project-root "$PROJECT_ROOT" \
     --config "$RQKMEANS_CONFIG" \
-    --embedding-path "$TOKENIZER_EMB_PATH" \
-    --embedding-source tokenizer_item_embedding \
+    --embedding-path "$ITEM_EMB_PATH" \
+    --embedding-source item_embedding \
     --indexer-path "$INDEXER_PATH" \
     --output-path "$RQKMEANS_CKPT_PATH" \
     --item-sid-path "$ITEM_SID_PATH" \
@@ -273,15 +277,15 @@ echo "[INFO] CONFIG=$CONFIG"
 echo "[INFO] TRAIN_SEQ_PATH=$TRAIN_SEQ_PATH"
 echo "[INFO] VALID_SEQ_PATH=$VALID_SEQ_PATH"
 echo "[INFO] EVAL_SEQ_PATH=$EVAL_SEQ_PATH"
-echo "[INFO] TOKENIZER_TOWER_CKPT_PATH=$TOKENIZER_TOWER_CKPT_PATH"
-echo "[INFO] TOKENIZER_EMB_PATH=$TOKENIZER_EMB_PATH"
+echo "[INFO] ITEM_TOWER_CKPT_PATH=$ITEM_TOWER_CKPT_PATH"
+echo "[INFO] ITEM_EMB_PATH=$ITEM_EMB_PATH"
 echo "[INFO] ITEM_SID_PATH=$ITEM_SID_PATH"
 echo "[INFO] SID_TO_ITEMS_PATH=$SID_TO_ITEMS_PATH"
 echo "[INFO] SEMANTIC_REPORT_PATH=$SEMANTIC_REPORT_PATH"
 echo "[INFO] CHECKPOINT_PATH=$CHECKPOINT_PATH"
 echo "[INFO] PREDICTIONS_PATH=$PREDICTIONS_PATH"
 echo "[INFO] EVAL_REPORT_PATH=$EVAL_REPORT_PATH"
-echo "[INFO] ITEM_CONTEXT_CACHE_PATH=$ITEM_CONTEXT_CACHE_PATH"
+echo "[INFO] ITEM_HOTNESS_CACHE_PATH=$ITEM_HOTNESS_CACHE_PATH"
 
 train_cmd=(
   "$PYTHON_BIN" scripts/train_gst.py
@@ -292,17 +296,16 @@ train_cmd=(
   --config "$CONFIG"
   --output-path "$CHECKPOINT_PATH"
   --click-action "$CLICK_ACTION"
-  --item-context-cache-path "$ITEM_CONTEXT_CACHE_PATH"
+  --item-hotness-cache-path "$ITEM_HOTNESS_CACHE_PATH"
   --item-hotness-bucket-count "$ITEM_HOTNESS_BUCKET_COUNT"
-  --item-context-feature-dim "$ITEM_CONTEXT_FEATURE_DIM"
+  --item-hotness-dim "$ITEM_HOTNESS_DIM"
   --num-workers "$NUM_WORKERS"
   "${common_item_args[@]}"
 )
-if [[ "$ITEM_CONTEXT_FEATURES_ENABLED" != "1" ]]; then
-  train_cmd+=(--disable-item-context-features)
-fi
 if [[ -n "$RESUME_CHECKPOINT" ]]; then
   train_cmd+=(--resume-checkpoint "$RESUME_CHECKPOINT")
+elif [[ -e "$ITEM_TOWER_CKPT_PATH" ]]; then
+  train_cmd+=(--item-tower-init-checkpoint "$ITEM_TOWER_CKPT_PATH")
 fi
 if [[ -e "$USER_FEAT_PATH" ]]; then
   train_cmd+=(--user-feat-path "$USER_FEAT_PATH")
@@ -323,15 +326,12 @@ infer_cmd=(
   --eval-report-path "$EVAL_REPORT_PATH"
   --top-k "$TOP_K"
   --beam-size "$BEAM_SIZE"
-  --item-context-cache-path "$ITEM_CONTEXT_CACHE_PATH"
+  --item-hotness-cache-path "$ITEM_HOTNESS_CACHE_PATH"
   --item-hotness-bucket-count "$ITEM_HOTNESS_BUCKET_COUNT"
-  --item-context-feature-dim "$ITEM_CONTEXT_FEATURE_DIM"
+  --item-hotness-dim "$ITEM_HOTNESS_DIM"
   --num-workers "$NUM_WORKERS"
   "${common_item_args[@]}"
 )
-if [[ "$ITEM_CONTEXT_FEATURES_ENABLED" != "1" ]]; then
-  infer_cmd+=(--disable-item-context-features)
-fi
 if [[ -e "$USER_FEAT_PATH" ]]; then
   infer_cmd+=(--user-feat-path "$USER_FEAT_PATH")
 fi
@@ -345,8 +345,8 @@ echo "[INFO] Starting inference..."
 "${infer_cmd[@]}" 2>&1 | tee "$INFER_LOG_PATH"
 
 echo "[INFO] Done."
-echo "[INFO] tokenizer_tower_ckpt=$TOKENIZER_TOWER_CKPT_PATH"
-echo "[INFO] tokenizer_embedding=$TOKENIZER_EMB_PATH"
+echo "[INFO] item_tower_ckpt=$ITEM_TOWER_CKPT_PATH"
+echo "[INFO] item_embedding=$ITEM_EMB_PATH"
 echo "[INFO] rqkmeans_ckpt=$RQKMEANS_CKPT_PATH"
 echo "[INFO] item_sid=$ITEM_SID_PATH"
 echo "[INFO] sid_to_items=$SID_TO_ITEMS_PATH"

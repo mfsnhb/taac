@@ -74,10 +74,11 @@ def main() -> None:
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--item-feature-cache-dir", default="data/processed/cache/item_features")
     parser.add_argument("--item-feature-cache-dtype", default="float16")
-    parser.add_argument("--item-context-cache-path", default="data/processed/generative/item_context_features.pt")
+    parser.add_argument("--item-hotness-cache-path", default="data/processed/generative/item_hotness.pt")
     parser.add_argument("--item-hotness-bucket-count", type=int, default=32)
-    parser.add_argument("--item-context-feature-dim", type=int, default=32)
-    parser.add_argument("--disable-item-context-features", action="store_true")
+    parser.add_argument("--item-hotness-dim", type=int, default=32)
+    parser.add_argument("--include-beam-items", action="store_true")
+    parser.add_argument("--include-candidate-scores", action="store_true")
     args = parser.parse_args()
 
     config_path = _resolve_path(args.config)
@@ -98,7 +99,7 @@ def main() -> None:
     setup_logging()
     logger = logging.getLogger(__name__)
     config = load_yaml(config_path)
-    config["item_context_feature_dim"] = int(args.item_context_feature_dim)
+    config["item_hotness_dim"] = int(args.item_hotness_dim)
     architecture = str(config.get("architecture", "gst")).strip().lower()
     dense_rerank_mode = _resolve_dense_rerank_mode(config)
     dense_rerank_alpha = float(config.get("dense_rerank_alpha", 1.0))
@@ -144,21 +145,21 @@ def main() -> None:
         scanner_batch_size=scanner_batch_size,
         cache_dir=item_feature_cache_dir,
         cache_dtype=str(args.item_feature_cache_dtype),
-        item_context_seq_paths=seq_paths,
-        item_context_enabled=not bool(args.disable_item_context_features),
-        item_context_cache_path=args.item_context_cache_path,
+        item_hotness_seq_paths=seq_paths,
+        item_hotness_enabled=True,
+        item_hotness_cache_path=args.item_hotness_cache_path,
         item_hotness_bucket_count=int(args.item_hotness_bucket_count),
         item_hotness=None,
         logger=logger,
     )
     if item_feature_lookup is not None:
         logger.info(
-            "Item feature lookup loaded: item_feat_path=%s indexer_path=%s items=%d features=%s context_features=%s",
+            "Item feature lookup loaded: item_feat_path=%s indexer_path=%s items=%d features=%s hotness=%s",
             item_feat_path,
             indexer_path,
             int(item_feature_lookup.item_ids.numel()),
             list(item_feature_lookup.feature_ids),
-            list(item_feature_lookup.context_feature_ids),
+            list(item_feature_lookup.hotness_ids),
         )
         logger.info(
             "Item dense feature lookup loaded: mm81_dim=%d mm82_dim=%d",
@@ -174,7 +175,6 @@ def main() -> None:
         max_seq_len=model_max_seq_len,
         user_feature_store=user_feature_store,
         item_feature_lookup=item_feature_lookup,
-        item_tower_role="retrieval",
     ).to(config["device"])
     state_dict = torch.load(checkpoint_path, map_location=torch.device(config["device"]))
     model.load_state_dict(state_dict)
@@ -213,6 +213,8 @@ def main() -> None:
         dense_rerank_alpha=dense_rerank_alpha,
         num_workers=int(args.num_workers),
         log_every_steps=int(args.log_every_steps),
+        include_beam_items=bool(args.include_beam_items),
+        include_candidate_scores=bool(args.include_candidate_scores),
         logger=logger,
     )
     top_k_values = [10, 20, 30]
@@ -239,6 +241,8 @@ def main() -> None:
         "beam_size": int(args.beam_size),
         "dense_rerank_mode": dense_rerank_mode,
         "dense_rerank_alpha": float(dense_rerank_alpha),
+        "include_beam_items": bool(args.include_beam_items),
+        "include_candidate_scores": bool(args.include_candidate_scores),
         "metrics": metrics,
     }
     predictions_path.parent.mkdir(parents=True, exist_ok=True)

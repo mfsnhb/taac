@@ -313,24 +313,20 @@ class GSTRelativeAttentionBias(torch.nn.Module):
         self,
         *,
         sequence_length: int,
-        event_time_gap_ids: torch.Tensor,
-        event_sequence_length: int,
+        event_timestamp_seconds: torch.Tensor,
     ) -> torch.Tensor:
-        device = event_time_gap_ids.device
+        device = event_timestamp_seconds.device
         positions = torch.arange(int(sequence_length), device=device)
         relative_positions = (positions.unsqueeze(0) - positions.unsqueeze(1)).abs().clamp(max=self.max_position_bucket)
         bias = self.position_bias(relative_positions).permute(2, 0, 1).unsqueeze(0)
 
-        time_gap_ids = event_time_gap_ids.clamp(min=0, max=self.time_gap_bucket_count)
-        if int(sequence_length) > int(event_sequence_length):
-            pad = torch.zeros(
-                (time_gap_ids.shape[0], int(sequence_length) - int(event_sequence_length)),
-                device=device,
-                dtype=time_gap_ids.dtype,
-            )
-            time_gap_ids = torch.cat([time_gap_ids, pad], dim=1)
-        key_time_gap_ids = time_gap_ids[:, : int(sequence_length)]
-        time_bias = self.time_gap_bias(key_time_gap_ids).permute(0, 2, 1).unsqueeze(2)
+        bos_timestamps = torch.zeros((event_timestamp_seconds.shape[0], 1), device=device, dtype=event_timestamp_seconds.dtype)
+        timestamp_seconds = torch.cat([bos_timestamps, event_timestamp_seconds], dim=1)[:, : int(sequence_length)]
+        deltas = (timestamp_seconds.unsqueeze(1) - timestamp_seconds.unsqueeze(2)).abs()
+        valid_pairs = (timestamp_seconds.unsqueeze(1) > 0) & (timestamp_seconds.unsqueeze(2) > 0)
+        time_gap_ids = torch.where(deltas > 0, torch.floor(torch.log2(deltas.to(dtype=torch.float32))).to(dtype=torch.long) + 1, torch.zeros_like(deltas))
+        time_gap_ids = time_gap_ids.masked_fill(~valid_pairs, 0).clamp(min=0, max=self.time_gap_bucket_count)
+        time_bias = self.time_gap_bias(time_gap_ids).permute(0, 3, 1, 2)
         return bias + time_bias
 
 
@@ -373,7 +369,7 @@ class GSTTransductionBlock(torch.nn.Module):
         attention_mask: torch.Tensor,
         key_padding_mask: torch.Tensor,
         event_time_gap_ids: torch.Tensor,
-        event_sequence_length: int,
+        event_timestamp_seconds: torch.Tensor,
     ) -> torch.Tensor:
         residual = hidden_states
         normalized = self.input_norm(hidden_states)
@@ -386,8 +382,7 @@ class GSTTransductionBlock(torch.nn.Module):
         logits = torch.matmul(q_heads, k_heads.transpose(-2, -1)) * (self.head_dim ** -0.5)
         logits = logits + self.relative_bias(
             sequence_length=int(hidden_states.shape[1]),
-            event_time_gap_ids=event_time_gap_ids,
-            event_sequence_length=int(event_sequence_length),
+            event_timestamp_seconds=event_timestamp_seconds,
         ).to(dtype=logits.dtype)
         invalid_mask = attention_mask.unsqueeze(0).unsqueeze(0) | key_padding_mask.unsqueeze(1).unsqueeze(2)
         logits = logits.masked_fill(invalid_mask, 0.0).clamp(min=-20.0, max=20.0)
@@ -426,6 +421,7 @@ class GenerativeSequentialTransducer(torch.nn.Module):
         user_array_feature_count: int = 0,
         user_array_max_len: int = 5,
         gradient_checkpointing: bool = False,
+        use_item_embedding_film: bool = False,
     ) -> None:
         super().__init__()
         self.sid_vocab_sizes = tuple(int(size) for size in sid_vocab_sizes)
@@ -440,6 +436,7 @@ class GenerativeSequentialTransducer(torch.nn.Module):
         self.timestamp_bucket_count = max(2, int(timestamp_bucket_count))
         self.similarity_function = str(similarity_function).strip().lower()
         self.gradient_checkpointing = bool(gradient_checkpointing)
+        self.use_item_embedding_film = bool(use_item_embedding_film)
 
         self.user_hash_size = max(2, int(user_hash_size))
         self.user_feature_hash_size = max(2, int(user_feature_hash_size))
@@ -451,15 +448,13 @@ class GenerativeSequentialTransducer(torch.nn.Module):
             torch.nn.LayerNorm(self.item_embedding_dim),
             torch.nn.Linear(self.item_embedding_dim, self.hidden_size),
         )
+        self.sequence_film_projection = torch.nn.Linear(self.hidden_size, self.hidden_size * 2) if self.use_item_embedding_film else None
         self.action_embedding = torch.nn.Embedding(self.action_vocab_size + 1, self.hidden_size, padding_idx=0)
         self.time_gap_embedding = torch.nn.Embedding(self.time_gap_bucket_count + 1, self.hidden_size, padding_idx=0)
-        self.timestamp_embedding = torch.nn.Embedding(self.timestamp_bucket_count + 1, self.hidden_size, padding_idx=0)
-        self.timestamp_fourier_encoding = FourierTimestampEncoding(
-            self.hidden_size,
-            num_bands=int(timestamp_fourier_bands),
-        )
+        self.hour_embedding = torch.nn.Embedding(25, self.hidden_size, padding_idx=0)
+        self.weekday_embedding = torch.nn.Embedding(8, self.hidden_size, padding_idx=0)
         self.token_type_embedding = torch.nn.Embedding(2, self.hidden_size)
-        self.pos_embedding = torch.nn.Embedding(self.max_seq_len, self.hidden_size)
+        self.pos_embedding = torch.nn.Embedding(self.max_seq_len + 1, self.hidden_size)
         self.dropout = torch.nn.Dropout(float(dropout))
         self.query_projection = torch.nn.Sequential(
             torch.nn.LayerNorm(self.hidden_size),
@@ -519,13 +514,7 @@ class GenerativeSequentialTransducer(torch.nn.Module):
         device: torch.device,
     ) -> torch.Tensor:
         total_length = int(sequence_length) + int(non_sequence_length)
-        mask = torch.zeros((total_length, total_length), device=device, dtype=torch.bool)
-        sequence_future_mask = torch.triu(
-            torch.ones((int(sequence_length), int(sequence_length)), device=device, dtype=torch.bool),
-            diagonal=1,
-        )
-        mask[: int(sequence_length), : int(sequence_length)] = sequence_future_mask
-        return mask
+        return torch.triu(torch.ones((total_length, total_length), device=device, dtype=torch.bool), diagonal=1)
 
     def _hash_ids(self, values: torch.Tensor, bucket_size: int) -> torch.Tensor:
         return _hash_positive_ids(values, int(bucket_size))
@@ -557,6 +546,8 @@ class GenerativeSequentialTransducer(torch.nn.Module):
         event_action_ids: torch.Tensor,
         event_time_gap_ids: torch.Tensor,
         event_timestamp_ids: torch.Tensor,
+        event_weekday_ids: torch.Tensor,
+        event_timestamp_seconds: torch.Tensor,
         token_type_ids: torch.Tensor | None = None,
         event_mask: torch.Tensor,
         user_id: torch.Tensor,
@@ -565,31 +556,38 @@ class GenerativeSequentialTransducer(torch.nn.Module):
         user_array_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         batch_size, seq_len, _ = event_item_embeddings.shape
-        positions = torch.arange(seq_len, device=event_item_embeddings.device).unsqueeze(0).expand(batch_size, -1)
-        event_hidden = (
-            self.pos_embedding(positions)
-            + self.token_type_embedding(torch.zeros_like(event_action_ids, dtype=torch.long))
-            + self.item_projection(event_item_embeddings)
-            + self.action_embedding(event_action_ids.clamp(min=0, max=self.action_vocab_size))
-            + self.time_gap_embedding(event_time_gap_ids.clamp(min=0, max=self.time_gap_bucket_count))
-            + self.timestamp_embedding(event_timestamp_ids.clamp(min=0, max=self.timestamp_bucket_count))
-            + self.timestamp_fourier_encoding(event_timestamp_ids.clamp(min=0, max=self.timestamp_bucket_count))
-        )
+        positions = torch.arange(1, seq_len + 1, device=event_item_embeddings.device).unsqueeze(0).expand(batch_size, -1)
         user_token = self._build_user_token_embedding(
             user_id=user_id,
             user_sparse=user_sparse,
             user_array=user_array,
             user_array_mask=user_array_mask,
         )
-        user_position = torch.full((batch_size, 1), int(seq_len), device=event_item_embeddings.device, dtype=torch.long)
+        item_hidden = self.item_projection(event_item_embeddings)
+        interaction_hidden = (
+            self.action_embedding(event_action_ids.clamp(min=0, max=self.action_vocab_size))
+            + self.time_gap_embedding(event_time_gap_ids.clamp(min=0, max=self.time_gap_bucket_count))
+            + self.hour_embedding(event_timestamp_ids.clamp(min=0, max=24))
+            + self.weekday_embedding(event_weekday_ids.clamp(min=0, max=7))
+        )
+        sequence_hidden = item_hidden + interaction_hidden
+        if self.sequence_film_projection is not None:
+            film_gamma, film_beta = self.sequence_film_projection(user_token).chunk(2, dim=-1)
+            sequence_hidden = sequence_hidden * (1.0 + film_gamma.unsqueeze(1)) + film_beta.unsqueeze(1)
+        event_hidden = (
+            self.pos_embedding(positions)
+            + self.token_type_embedding(torch.zeros_like(event_action_ids, dtype=torch.long))
+            + sequence_hidden
+        )
+        user_position = torch.zeros((batch_size, 1), device=event_item_embeddings.device, dtype=torch.long)
         user_hidden = (
             user_token.unsqueeze(1)
             + self.pos_embedding(user_position)
             + self.token_type_embedding(torch.ones((batch_size, 1), device=event_item_embeddings.device, dtype=torch.long))
         )
-        hidden = torch.cat([event_hidden, user_hidden], dim=1)
-        non_sequence_mask = torch.ones((batch_size, 1), device=event_mask.device, dtype=torch.bool)
-        extended_mask = torch.cat([event_mask, non_sequence_mask], dim=1)
+        hidden = torch.cat([user_hidden, event_hidden], dim=1)
+        bos_mask = torch.ones((batch_size, 1), device=event_mask.device, dtype=torch.bool)
+        extended_mask = torch.cat([bos_mask, event_mask], dim=1)
         hidden = self.dropout(hidden)
         return hidden * extended_mask.unsqueeze(-1).to(hidden.dtype), extended_mask
 
@@ -600,6 +598,8 @@ class GenerativeSequentialTransducer(torch.nn.Module):
         event_action_ids: torch.Tensor,
         event_time_gap_ids: torch.Tensor,
         event_timestamp_ids: torch.Tensor,
+        event_weekday_ids: torch.Tensor,
+        event_timestamp_seconds: torch.Tensor,
         token_type_ids: torch.Tensor,
         event_mask: torch.Tensor,
         user_id: torch.Tensor,
@@ -613,6 +613,8 @@ class GenerativeSequentialTransducer(torch.nn.Module):
             event_action_ids=event_action_ids,
             event_time_gap_ids=event_time_gap_ids,
             event_timestamp_ids=event_timestamp_ids,
+            event_weekday_ids=event_weekday_ids,
+            event_timestamp_seconds=event_timestamp_seconds,
             token_type_ids=token_type_ids,
             event_mask=event_mask,
             user_id=user_id,
@@ -636,7 +638,7 @@ class GenerativeSequentialTransducer(torch.nn.Module):
                         attention_mask=causal_mask,
                         key_padding_mask=~extended_event_mask,
                         event_time_gap_ids=event_time_gap_ids,
-                        event_sequence_length=event_seq_len,
+                        event_timestamp_seconds=event_timestamp_seconds,
                     )
 
                 encoded = checkpoint(run_layer, encoded, use_reentrant=False)
@@ -646,14 +648,14 @@ class GenerativeSequentialTransducer(torch.nn.Module):
                     attention_mask=causal_mask,
                     key_padding_mask=~extended_event_mask,
                     event_time_gap_ids=event_time_gap_ids,
-                    event_sequence_length=event_seq_len,
+                    event_timestamp_seconds=event_timestamp_seconds,
                 )
             layer_output = self.backbone_output_norms[layer_idx](encoded)
-            layer_hidden_states.append(layer_output[:, :event_seq_len, :])
-            non_sequence_layer_hidden_states.append(layer_output[:, event_seq_len:, :])
+            layer_hidden_states.append(layer_output[:, 1:, :])
+            non_sequence_layer_hidden_states.append(layer_output[:, :1, :])
         full_final_hidden_states = self.final_norm(encoded)
-        final_hidden_states = full_final_hidden_states[:, :event_seq_len, :]
-        non_sequence_hidden_states = full_final_hidden_states[:, event_seq_len:, :]
+        final_hidden_states = full_final_hidden_states[:, 1:, :]
+        non_sequence_hidden_states = full_final_hidden_states[:, :1, :]
         query_embeddings = self._normalize_queries(final_hidden_states)
         non_sequence_query_embeddings = self._normalize_queries(non_sequence_hidden_states)
         return EncodedStates(
@@ -675,10 +677,9 @@ class GenerativeSequentialTransducer(torch.nn.Module):
         self,
         item_ids: torch.Tensor,
         item_feature_ids: torch.Tensor | None = None,
-        item_context_feature_ids: torch.Tensor | None = None,
+        item_hotness_ids: torch.Tensor | None = None,
         item_mm81_embeddings: torch.Tensor | None = None,
         item_mm82_embeddings: torch.Tensor | None = None,
-        tower: str = "retrieval",
     ) -> torch.Tensor:
         if self.item_tower is None:
             raise RuntimeError("embed_item_ids requires item_tower to be configured.")
@@ -687,10 +688,9 @@ class GenerativeSequentialTransducer(torch.nn.Module):
         return self.item_tower(
             item_ids=item_ids,
             item_feature_ids=item_feature_ids,
-            item_context_feature_ids=item_context_feature_ids,
+            item_hotness_ids=item_hotness_ids,
             item_mm81_embeddings=item_mm81_embeddings,
             item_mm82_embeddings=item_mm82_embeddings,
-            tower=tower,
         )
 
     def forward(
@@ -700,6 +700,8 @@ class GenerativeSequentialTransducer(torch.nn.Module):
         event_action_ids: torch.Tensor,
         event_time_gap_ids: torch.Tensor,
         event_timestamp_ids: torch.Tensor,
+        event_weekday_ids: torch.Tensor,
+        event_timestamp_seconds: torch.Tensor,
         token_type_ids: torch.Tensor,
         event_mask: torch.Tensor,
         user_id: torch.Tensor,
@@ -713,6 +715,8 @@ class GenerativeSequentialTransducer(torch.nn.Module):
             event_action_ids=event_action_ids,
             event_time_gap_ids=event_time_gap_ids,
             event_timestamp_ids=event_timestamp_ids,
+            event_weekday_ids=event_weekday_ids,
+            event_timestamp_seconds=event_timestamp_seconds,
             token_type_ids=token_type_ids,
             event_mask=event_mask,
             user_id=user_id,

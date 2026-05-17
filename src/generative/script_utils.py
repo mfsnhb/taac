@@ -11,7 +11,7 @@ import torch
 
 from src.item_feature.io import ItemSparseFeatureStore
 
-from src.generative.dataset import TargetLogQ, UserFeatureStore
+from src.generative.dataset import LogQ, UserFeatureStore
 from src.generative.item_tower import FINALIST_ITEM_FEATURE_IDS, ItemFeatureLookup, TrainableItemTower
 from src.generative.model import GenerativeSequentialTransducer
 from src.item_feature.io import (
@@ -68,10 +68,13 @@ def load_matching_state_dict_by_shape(
     matched_state = {}
     skipped_count = 0
     for name, value in checkpoint.items():
-        if name not in model_state or tuple(model_state[name].shape) != tuple(value.shape):
+        target_name = name
+        if target_name not in model_state and target_name.startswith("item_tower."):
+            target_name = target_name.removeprefix("item_tower.")
+        if target_name not in model_state or tuple(model_state[target_name].shape) != tuple(value.shape):
             skipped_count += 1
             continue
-        matched_state[name] = value
+        matched_state[target_name] = value
     model.load_state_dict(matched_state, strict=False)
     if logger is not None:
         logger.info(
@@ -97,7 +100,7 @@ def resolve_logq_cache_path(path: str | Path | None, *, default_filename: str = 
 LOGQ_CACHE_SCOPE = "next_item_powered"
 
 
-def load_target_logq_cache(cache_path: Path, *, sampling_power: float) -> TargetLogQ:
+def load_logq_cache(cache_path: Path, *, sampling_power: float) -> LogQ:
     payload = torch.load(cache_path, map_location="cpu")
     if not isinstance(payload, dict):
         raise ValueError(f"Invalid LogQ cache payload: {cache_path}")
@@ -112,7 +115,7 @@ def load_target_logq_cache(cache_path: Path, *, sampling_power: float) -> Target
         raise ValueError(f"LogQ cache missing item_logq tensor: {cache_path}")
     if not isinstance(sampling_item_ids, torch.Tensor) or not isinstance(sampling_probs, torch.Tensor):
         raise ValueError(f"LogQ cache missing sampling distribution tensors: {cache_path}")
-    return TargetLogQ(
+    return LogQ(
         item_logq=item_logq.detach().cpu().to(dtype=torch.float32).contiguous(),
         min_logq=float(payload["min_logq"]),
         supervised_position_count=int(payload["supervised_position_count"]),
@@ -123,9 +126,9 @@ def load_target_logq_cache(cache_path: Path, *, sampling_power: float) -> Target
     )
 
 
-def save_target_logq_cache(
+def save_logq_cache(
     cache_path: Path,
-    target_logq: TargetLogQ,
+    logq: LogQ,
     *,
     seq_path: Path,
     max_len: int,
@@ -133,13 +136,13 @@ def save_target_logq_cache(
 ) -> None:
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
-        "item_logq": target_logq.item_logq.detach().cpu().to(dtype=torch.float32).contiguous(),
-        "min_logq": float(target_logq.min_logq),
-        "supervised_position_count": int(target_logq.supervised_position_count),
-        "unique_item_count": int(target_logq.unique_item_count),
-        "sampling_item_ids": target_logq.sampling_item_ids.detach().cpu().to(dtype=torch.long).contiguous(),
-        "sampling_probs": target_logq.sampling_probs.detach().cpu().to(dtype=torch.float32).contiguous(),
-        "sampling_power": float(target_logq.sampling_power),
+        "item_logq": logq.item_logq.detach().cpu().to(dtype=torch.float32).contiguous(),
+        "min_logq": float(logq.min_logq),
+        "supervised_position_count": int(logq.supervised_position_count),
+        "unique_item_count": int(logq.unique_item_count),
+        "sampling_item_ids": logq.sampling_item_ids.detach().cpu().to(dtype=torch.long).contiguous(),
+        "sampling_probs": logq.sampling_probs.detach().cpu().to(dtype=torch.float32).contiguous(),
+        "sampling_power": float(logq.sampling_power),
         "seq_path": str(seq_path),
         "max_len": int(max_len),
         "scope": LOGQ_CACHE_SCOPE,
@@ -159,7 +162,7 @@ def resolve_item_hotness_cache_path(path: str | Path | None, *, default_filename
     return resolved
 
 
-ITEM_HOTNESS_CACHE_SCOPE = "item_frequency"
+ITEM_HOTNESS_CACHE_SCOPE = "item_hotness"
 
 
 def load_item_hotness_cache(cache_path: Path) -> torch.Tensor:
@@ -180,6 +183,7 @@ def save_item_hotness_cache(
     *,
     seq_path: Path,
     max_len: int,
+    hotness_bucket_count: int,
     item_sid_path: Path | None = None,
 ) -> None:
     cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -187,6 +191,7 @@ def save_item_hotness_cache(
         "item_hotness": item_hotness.detach().cpu().to(dtype=torch.long).contiguous(),
         "seq_path": str(seq_path),
         "max_len": int(max_len),
+        "hotness_bucket_count": int(hotness_bucket_count),
         "scope": ITEM_HOTNESS_CACHE_SCOPE,
     }
     if item_sid_path is not None:
@@ -302,51 +307,29 @@ def build_trainable_item_tower(
     *,
     config: Mapping[str, object],
     item_feature_lookup: ItemFeatureLookup,
-    item_tower_role: str,
 ) -> tuple[TrainableItemTower, int]:
     item_embedding_dim = int(config.get("item_tower_output_dim", config.get("item_embedding_dim", config["hidden_size"])))
-    item_tower_role = str(item_tower_role).strip().lower()
-    if item_tower_role not in {"tokenizer", "retrieval"}:
-        raise ValueError(f"Unsupported item_tower_role={item_tower_role!r}.")
+    selected_feature_ids = _as_string_tuple(
+        config.get("shared_item_feature_ids", config.get("item_feature_ids")),
+        FINALIST_ITEM_FEATURE_IDS,
+    )
     item_tower = TrainableItemTower(
         max_item_id=int(item_feature_lookup.max_item_id),
         feature_ids=tuple(item_feature_lookup.feature_ids),
         feature_vocab_sizes=tuple(item_feature_lookup.feature_vocab_sizes),
         output_dim=int(item_embedding_dim),
-        item_id_dim=int(
-            config.get(
-                "retrieval_item_id_dim",
-                config.get("item_tower_item_id_dim", min(128, int(config["hidden_size"]))),
-            )
-        ),
+        item_id_dim=int(config.get("item_tower_item_id_dim", min(128, int(config["hidden_size"])))),
         sparse_base_dim=int(config.get("item_tower_sparse_base_dim", int(config["hidden_size"]))),
         feature_hash_size=int(config.get("item_tower_feature_hash_size", 200_003)),
         item_hash_size=int(config.get("item_tower_item_hash_size", 1_000_003)),
         dropout=float(config.get("item_tower_dropout", 0.1)),
-        use_item_id_embedding=bool(
-            config.get(
-                "retrieval_use_item_id_embedding",
-                config.get("item_tower_use_item_id_embedding", True),
-            )
-        ),
         normalize_output=bool(config.get("item_tower_normalize_output", True)),
-        tokenizer_feature_ids=_as_string_tuple(config.get("tokenizer_item_feature_ids"), FINALIST_ITEM_FEATURE_IDS),
-        retrieval_feature_ids=_as_string_tuple(config.get("retrieval_item_feature_ids"), FINALIST_ITEM_FEATURE_IDS),
-        tokenizer_mm81_dim=int(item_feature_lookup.mm81_dim),
-        retrieval_mm81_dim=int(item_feature_lookup.mm81_dim),
-        retrieval_mm82_dim=int(item_feature_lookup.mm82_dim),
-        context_feature_vocab_sizes=tuple(item_feature_lookup.context_feature_vocab_sizes),
-        context_feature_dim=int(config.get("item_context_feature_dim", 32)),
+        selected_feature_ids=selected_feature_ids,
+        mm81_dim=int(item_feature_lookup.mm81_dim),
+        mm82_dim=int(item_feature_lookup.mm82_dim),
+        hotness_vocab_sizes=tuple(item_feature_lookup.hotness_vocab_sizes),
+        hotness_dim=int(config.get("item_hotness_dim", 32)),
         mm_projection_dim=int(config.get("item_tower_mm_projection_dim", 128)),
-        retrieval_cross_feature_pairs=_parse_cross_feature_pairs(config.get("retrieval_cross_feature_pairs")),
-        retrieval_cross_hash_size=int(config.get("retrieval_cross_hash_size", 200_003)),
-        retrieval_cross_dim=(
-            None
-            if config.get("retrieval_cross_dim") is None
-            else int(config.get("retrieval_cross_dim"))
-        ),
-        include_tokenizer_tower=item_tower_role == "tokenizer",
-        include_retrieval_tower=item_tower_role == "retrieval",
     )
     return item_tower, item_embedding_dim
 
@@ -360,14 +343,12 @@ def build_generative_model(
     max_seq_len: int,
     user_feature_store: UserFeatureStore,
     item_feature_lookup: ItemFeatureLookup | None = None,
-    item_tower_role: str = "retrieval",
 ) -> torch.nn.Module:
     if item_feature_lookup is None:
         raise RuntimeError("model initialization requires item_feature_lookup.")
     item_tower, item_embedding_dim = build_trainable_item_tower(
         config=config,
         item_feature_lookup=item_feature_lookup,
-        item_tower_role=item_tower_role,
     )
     return GenerativeSequentialTransducer(
         sid_vocab_sizes=sid_vocab_sizes,
@@ -389,6 +370,7 @@ def build_generative_model(
         user_array_feature_count=user_feature_store.array_feature_count,
         user_array_max_len=user_feature_store.array_max_len,
         gradient_checkpointing=bool(config.get("gradient_checkpointing", False)),
+        use_item_embedding_film=bool(config.get("use_item_embedding_film", False)),
     )
 
 
@@ -447,28 +429,26 @@ def _log_bucket(values: torch.Tensor, bucket_count: int) -> torch.Tensor:
     return torch.where(values > 0, bucket.clamp(max=int(bucket_count)), torch.zeros_like(bucket))
 
 
-def _build_item_hotness_context_features(
+def _build_item_hotness(
     *,
     item_ids: torch.Tensor,
-    hotness_bucket_count: int,
     item_hotness: torch.Tensor | None = None,
 ) -> torch.Tensor:
     item_ids_cpu = item_ids.detach().cpu().to(dtype=torch.long)
     if item_hotness is None:
-        hotness = torch.zeros(int(item_ids_cpu.numel()), dtype=torch.long)
-    else:
-        source_hotness = item_hotness.detach().cpu().to(dtype=torch.long)
-        valid_item_ids = item_ids_cpu.clamp(min=0, max=max(0, int(source_hotness.numel()) - 1))
-        in_range = item_ids_cpu.ge(0) & item_ids_cpu.lt(int(source_hotness.numel()))
-        hotness = torch.where(
-            in_range,
-            source_hotness.index_select(0, valid_item_ids),
-            torch.zeros(int(item_ids_cpu.numel()), dtype=torch.long),
-        )
-    return _log_bucket(hotness, int(hotness_bucket_count)).unsqueeze(-1).to(dtype=torch.long)
+        return torch.zeros((int(item_ids_cpu.numel()), 1), dtype=torch.long)
+    source_hotness = item_hotness.detach().cpu().to(dtype=torch.long)
+    valid_item_ids = item_ids_cpu.clamp(min=0, max=max(0, int(source_hotness.numel()) - 1))
+    in_range = item_ids_cpu.ge(0) & item_ids_cpu.lt(int(source_hotness.numel()))
+    hotness = torch.where(
+        in_range,
+        source_hotness.index_select(0, valid_item_ids),
+        torch.zeros(int(item_ids_cpu.numel()), dtype=torch.long),
+    )
+    return hotness.unsqueeze(-1).to(dtype=torch.long)
 
 
-def resolve_item_context_cache_path(path: str | Path | None, *, default_filename: str = "item_context_features.pt") -> Path | None:
+def resolve_item_hotness_cache_path(path: str | Path | None, *, default_filename: str = "item_hotness.pt") -> Path | None:
     if path is None or str(path).strip() == "":
         return None
     resolved = Path(path).expanduser().resolve()
@@ -479,26 +459,26 @@ def resolve_item_context_cache_path(path: str | Path | None, *, default_filename
     return resolved
 
 
-GST_ITEM_CONTEXT_CACHE_SCOPE = "gst_hotness"
+ITEM_HOTNESS_CACHE_SCOPE = "item_hotness"
 
 
-def _load_item_context_feature_cache(cache_path: Path, *, expected_metadata: Mapping[str, object]) -> torch.Tensor | None:
+def _load_item_hotness_cache(cache_path: Path, *, expected_metadata: Mapping[str, object]) -> torch.Tensor | None:
     if not cache_path.exists():
         return None
     payload = torch.load(cache_path, map_location="cpu")
     if not isinstance(payload, dict):
-        raise ValueError(f"Invalid item context cache payload: {cache_path}")
+        raise ValueError(f"Invalid item hotness cache payload: {cache_path}")
     if payload.get("metadata") != dict(expected_metadata):
-        raise ValueError(f"Stale item context cache metadata: {cache_path}")
-    context_matrix = payload.get("context_matrix")
-    if not isinstance(context_matrix, torch.Tensor):
-        raise ValueError(f"Item context cache missing context_matrix tensor: {cache_path}")
-    return context_matrix.to(dtype=torch.long).contiguous()
+        raise ValueError(f"Stale item hotness cache metadata: {cache_path}")
+    hotness_matrix = payload.get("hotness_matrix")
+    if not isinstance(hotness_matrix, torch.Tensor):
+        raise ValueError(f"Item hotness cache missing hotness_matrix tensor: {cache_path}")
+    return hotness_matrix.to(dtype=torch.long).contiguous()
 
 
-def _save_item_context_feature_cache(
+def _save_item_hotness_cache(
     cache_path: Path,
-    context_matrix: torch.Tensor,
+    hotness_matrix: torch.Tensor,
     *,
     metadata: Mapping[str, object],
 ) -> None:
@@ -506,67 +486,26 @@ def _save_item_context_feature_cache(
     torch.save(
         {
             "metadata": dict(metadata),
-            "context_matrix": context_matrix.detach().cpu().to(dtype=torch.long).contiguous(),
+            "hotness_matrix": hotness_matrix.detach().cpu().to(dtype=torch.long).contiguous(),
         },
         cache_path,
     )
 
 
-def _attach_item_context_features(
+def _lookup_item_hotness(
     *,
     lookup: ItemFeatureLookup,
-    config: Mapping[str, object],
-    seq_paths: tuple[Path, ...],
-    scanner_batch_size: int,
-    cache_path: Path | None,
     hotness_bucket_count: int,
     item_hotness: torch.Tensor | None = None,
-    logger: logging.Logger | None = None,
 ) -> ItemFeatureLookup:
-    if not seq_paths:
-        return lookup
-    hotness_bucket_count = int(hotness_bucket_count)
-    context_feature_ids = ("hotness_bucket",)
-    context_vocab_sizes = (int(hotness_bucket_count),)
-    metadata = {
-        "scope": GST_ITEM_CONTEXT_CACHE_SCOPE,
-        "seq_paths": "|".join(_path_signature(path) for path in seq_paths),
-        "item_count": int(lookup.item_ids.numel()),
-        "first_item_id": int(lookup.item_ids[0].item()) if int(lookup.item_ids.numel()) > 0 else 0,
-        "last_item_id": int(lookup.item_ids[-1].item()) if int(lookup.item_ids.numel()) > 0 else 0,
-        "context_feature_ids": ",".join(context_feature_ids),
-        "hotness_bucket_count": int(hotness_bucket_count),
-    }
-    context_matrix = None
-    if cache_path is not None and cache_path.exists():
-        try:
-            context_matrix = _load_item_context_feature_cache(cache_path, expected_metadata=metadata)
-            if logger is not None:
-                logger.info("GST item context cache loaded: path=%s", cache_path)
-        except ValueError as exc:
-            if logger is not None:
-                logger.info("GST item context cache rebuild required: path=%s reason=%s", cache_path, exc)
-    if context_matrix is None:
-        if logger is not None:
-            logger.info(
-                "Building GST item hotness feature: seq_paths=%s items=%d hotness_buckets=%d",
-                [str(path) for path in seq_paths],
-                int(lookup.item_ids.numel()),
-                int(hotness_bucket_count),
-            )
-        context_matrix = _build_item_hotness_context_features(
-            item_ids=lookup.item_ids,
-            hotness_bucket_count=int(hotness_bucket_count),
-            item_hotness=item_hotness,
-        )
-        if cache_path is not None:
-            _save_item_context_feature_cache(cache_path, context_matrix, metadata=metadata)
-            if logger is not None:
-                logger.info("GST item context cache saved: path=%s", cache_path)
-    return lookup.with_context_features(
-        context_feature_ids=context_feature_ids,
-        context_feature_vocab_sizes=context_vocab_sizes,
-        context_feature_matrix=context_matrix,
+    hotness_matrix = _build_item_hotness(
+        item_ids=lookup.item_ids,
+        item_hotness=item_hotness,
+    )
+    return lookup.with_hotness(
+        hotness_ids=("hotness_bucket",),
+        hotness_vocab_sizes=(int(hotness_bucket_count),),
+        hotness_matrix=hotness_matrix,
     )
 
 
@@ -581,9 +520,9 @@ def resolve_item_feature_lookup_from_config(
     scanner_batch_size: int,
     cache_dir: str | Path | None = None,
     cache_dtype: str = "float16",
-    item_context_enabled: bool = False,
-    item_context_seq_paths: object = None,
-    item_context_cache_path: str | Path | None = None,
+    item_hotness_enabled: bool = False,
+    item_hotness_seq_paths: object = None,
+    item_hotness_cache_path: str | Path | None = None,
     item_hotness_bucket_count: int = 32,
     item_hotness: torch.Tensor | None = None,
     logger: logging.Logger | None = None,
@@ -611,7 +550,7 @@ def resolve_item_feature_lookup_from_config(
 
     if mm82_emb_arg_path is not None:
         mm82_emb_path = str(Path(mm82_emb_arg_path).expanduser().resolve())
-    elif config.get("mm82_emb_path") and bool(config.get("retrieval_use_mm82", False)):
+    elif config.get("mm82_emb_path") and bool(config.get("item_tower_use_mm82", False)):
         mm82_emb_path = str(Path(str(config.get("mm82_emb_path"))).expanduser().resolve())
     else:
         mm82_emb_path = None
@@ -697,25 +636,20 @@ def resolve_item_feature_lookup_from_config(
         mm81_store=mm81_store,
         mm82_store=mm82_store,
     )
-    if bool(item_context_enabled):
-        context_cache_path = resolve_item_context_cache_path(item_context_cache_path)
-        if context_cache_path is None and cache_dir_path is not None:
-            context_metadata = {
-                "scope": GST_ITEM_CONTEXT_CACHE_SCOPE,
-                "seq_paths": "|".join(_path_signature(path) for path in _as_path_tuple(item_context_seq_paths)),
+    if bool(item_hotness_enabled):
+        hotness_cache_path = resolve_item_hotness_cache_path(item_hotness_cache_path)
+        if hotness_cache_path is None and cache_dir_path is not None:
+            hotness_metadata = {
+                "scope": ITEM_HOTNESS_CACHE_SCOPE,
+                "seq_paths": "|".join(_path_signature(path) for path in _as_path_tuple(item_hotness_seq_paths)),
                 "item_count": int(lookup.item_ids.numel()),
                 "hotness_bucket_count": int(item_hotness_bucket_count),
             }
-            context_cache_path = cache_dir_path / f"gst_item_context_{_cache_fingerprint(context_metadata)}.pt"
-        lookup = _attach_item_context_features(
+            hotness_cache_path = cache_dir_path / f"item_hotness_{_cache_fingerprint(hotness_metadata)}.pt"
+        lookup = _lookup_item_hotness(
             lookup=lookup,
-            config=config,
-            seq_paths=_as_path_tuple(item_context_seq_paths),
-            scanner_batch_size=int(scanner_batch_size),
-            cache_path=context_cache_path,
             hotness_bucket_count=int(item_hotness_bucket_count),
             item_hotness=item_hotness,
-            logger=logger,
         )
     return (
         lookup,

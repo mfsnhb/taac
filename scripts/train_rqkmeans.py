@@ -12,7 +12,7 @@ from _bootstrap import bootstrap
 
 bootstrap()
 
-from src.semantic_id.embedding_loader import load_indexer_item_map, load_precomputed_tokenizer_embeddings, load_tokenizer_embeddings
+from src.semantic_id.embedding_loader import load_indexer_item_map, load_precomputed_item_embeddings, load_item_embeddings
 from src.semantic_id.index import build_sid_to_items, summarize_sid_collisions
 from src.semantic_id.rqkmeans import fit_rqkmeans, reassign_large_bucket_rqkmeans_codes, rqkmeans_config_from_dict
 from src.semantic_id.script_utils import (
@@ -105,7 +105,7 @@ def main() -> None:
     if embedding_path is not None:
         embedding_source = str(args.embedding_source or "precomputed_parquet")
         logger.info("Loading precomputed embeddings: embedding_path=%s source=%s", embedding_path, embedding_source)
-        bundle = load_precomputed_tokenizer_embeddings(embedding_path)
+        bundle = load_precomputed_item_embeddings(embedding_path)
     else:
         if mm_emb_path is None or indexer_path is None:
             raise ValueError("Either --embedding-path or both --mm-emb-path and --indexer-path must be provided.")
@@ -115,7 +115,7 @@ def main() -> None:
             mm_emb_path,
             indexer_path,
         )
-        bundle = load_tokenizer_embeddings(
+        bundle = load_item_embeddings(
             mm_emb_path=mm_emb_path,
             indexer_path=indexer_path,
             mm_emb_batch_size=int(args.mm_emb_batch_size or config_dict.get("mm_emb_batch_size", 200000)),
